@@ -2455,7 +2455,7 @@ var _ = Describe("RabbitMQ Controller", func() {
 	})
 })
 
-var _ = Describe("RabbitMq cluster health reporting", func() {
+var _ = Describe("RabbitMQ cluster health reporting", func() {
 	var rabbitmqName types.NamespacedName
 
 	// createReadyBrokerPod gives the controller a pod to send its management
@@ -2535,8 +2535,8 @@ var _ = Describe("RabbitMq cluster health reporting", func() {
 	})
 
 	// Not being able to reach a broker tells you nothing about whether the spec
-	// was applied. If this read could mark the RabbitMq not ready, one failed
-	// HTTP request would spread to everything waiting on the RabbitMq.
+	// was applied. If this read could mark RabbitMQ not ready, one failed
+	// HTTP request would spread to everything waiting on RabbitMQ.
 	It("records a failed observation without affecting readiness", func() {
 		rabbitMQMgmt.Fail(http.StatusServiceUnavailable)
 		DeferCleanup(func() { rabbitMQMgmt.Respond("[]", "[]") })

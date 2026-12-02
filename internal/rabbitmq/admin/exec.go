@@ -89,7 +89,7 @@ func (c *Client) Command(
 	// A caller-supplied executor does not need a Kubernetes client; the
 	// default one does. Having neither means there is no way to run anything.
 	if c.exec == nil && c.kclient == nil {
-		return CommandOutput{}, fmt.Errorf("RabbitMq admin client cannot run commands: built without exec")
+		return CommandOutput{}, fmt.Errorf("RabbitMQ admin client cannot run commands: built without exec")
 	}
 	cmd := append([]string{command}, args...)
 	commandCtx, cancel := context.WithTimeout(ctx, commandTimeout)

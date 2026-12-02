@@ -403,13 +403,13 @@ type RabbitMqClusterHealth struct {
 	// +kubebuilder:validation:Optional
 	QuorumQueues int `json:"quorumQueues,omitempty"`
 
-	// UnderReplicatedQuorumQueues is how many of those have fewer replicas
+	// UnderReplicatedQuorumQueues is how many quorum queues have fewer replicas
 	// online than they should. These queues still work, and RabbitMQ normally
 	// replaces the missing replica by itself.
 	// +kubebuilder:validation:Optional
 	UnderReplicatedQuorumQueues int `json:"underReplicatedQuorumQueues,omitempty"`
 
-	// QuorumQueuesBelowQuorum is how many have lost more than half of their
+	// QuorumQueuesBelowQuorum is how many quorum queues have lost more than half of their
 	// replicas. These queues cannot be used until enough replicas come back.
 	// +kubebuilder:validation:Optional
 	QuorumQueuesBelowQuorum int `json:"quorumQueuesBelowQuorum,omitempty"`

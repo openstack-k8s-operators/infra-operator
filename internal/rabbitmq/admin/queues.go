@@ -79,16 +79,16 @@ func (c *Client) Queues(ctx context.Context, pod *corev1.Pod, columns string) ([
 		return nil, err
 	}
 	if queues == nil {
-		return nil, fmt.Errorf("RabbitMq queue scan did not return an array")
+		return nil, fmt.Errorf("RabbitMQ queue scan did not return an array")
 	}
 	seen := make(map[string]bool, len(queues))
 	for _, queue := range queues {
 		if queue.Name == "" || queue.Vhost == "" || queue.Type == "" {
-			return nil, fmt.Errorf("RabbitMq queue scan has a queue without name, vhost, or type")
+			return nil, fmt.Errorf("RabbitMQ queue scan has a queue without name, vhost, or type")
 		}
 		key := queue.Vhost + "\x00" + queue.Name
 		if seen[key] {
-			return nil, fmt.Errorf("RabbitMq queue scan returned the same queue twice")
+			return nil, fmt.Errorf("RabbitMQ queue scan returned the same queue twice")
 		}
 		seen[key] = true
 	}
@@ -104,19 +104,19 @@ func (c *Client) Queues(ctx context.Context, pod *corev1.Pod, columns string) ([
 // an error, rather than a count that looks fine but is not.
 func QuorumQueueMembers(queue Queue) (members, online map[string]bool, err error) {
 	if len(queue.Members) == 0 || queue.Online == nil {
-		return nil, nil, fmt.Errorf("RabbitMq quorum queue %s has unknown membership", queue.Ref())
+		return nil, nil, fmt.Errorf("RabbitMQ quorum queue %s has unknown membership", queue.Ref())
 	}
 	members = make(map[string]bool, len(queue.Members))
 	for _, member := range queue.Members {
 		if member == "" || members[member] {
-			return nil, nil, fmt.Errorf("RabbitMq quorum queue %s has ambiguous membership", queue.Ref())
+			return nil, nil, fmt.Errorf("RabbitMQ quorum queue %s has ambiguous membership", queue.Ref())
 		}
 		members[member] = true
 	}
 	online = make(map[string]bool, len(queue.Online))
 	for _, member := range queue.Online {
 		if !members[member] || online[member] {
-			return nil, nil, fmt.Errorf("RabbitMq quorum queue %s has ambiguous online members", queue.Ref())
+			return nil, nil, fmt.Errorf("RabbitMQ quorum queue %s has ambiguous online members", queue.Ref())
 		}
 		online[member] = true
 	}

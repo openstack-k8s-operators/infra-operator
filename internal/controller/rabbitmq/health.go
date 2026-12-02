@@ -79,10 +79,10 @@ var errQueueReplicationUnknown = errors.New("quorum queue replication could not 
 // reportClusterHealth asks RabbitMQ how it is doing and writes the answer to
 // status.clusterHealth.
 //
-// It only reports. It never fails the reconcile and never changes whether the
-// RabbitMq is Ready, because Ready is only true when every sub-condition is
+// It only reports. It never fails the reconcile and never changes whether
+// RabbitMQ is Ready, because Ready is only true when every sub-condition is
 // true. Adding one here would mean a broker that is briefly unreachable marks
-// the RabbitMq as not ready, and with it everything waiting on the RabbitMq -
+// RabbitMQ as not ready, and with it everything waiting on RabbitMQ -
 // which is far too much to conclude from one failed HTTP request.
 //
 // When a read fails, the error is written onto the previous report instead of

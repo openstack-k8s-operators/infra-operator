@@ -17,7 +17,7 @@ limitations under the License.
 // Package admin asks a running RabbitMQ cluster about its own state.
 //
 // Kubernetes can tell you whether the broker pods started. It cannot tell you
-// whether those brokers joined into one cluster, or whether a queue has all of
+// whether those brokers joined into one cluster or whether a queue has all of
 // its replicas, because RabbitMQ keeps track of that itself. This package asks
 // RabbitMQ over its management HTTP API and returns the answers as ordinary Go
 // values.

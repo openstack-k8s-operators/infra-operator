@@ -367,7 +367,7 @@ func main() {
 	clusterHealthRefresh := getEnvDuration(
 		"RABBITMQ_CLUSTER_HEALTH_REFRESH_INTERVAL",
 		rabbitmqcontroller.DefaultClusterHealthRefreshInterval)
-	setupLog.Info("Rabbitmq controller configured",
+	setupLog.Info("RabbitMQ controller configured",
 		"clusterHealthRefreshInterval", clusterHealthRefresh)
 	if err := (&rabbitmqcontroller.Reconciler{
 		Client:                       mgr.GetClient(),

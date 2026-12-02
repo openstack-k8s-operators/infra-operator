@@ -21,7 +21,7 @@ import (
 	"sync"
 )
 
-// rabbitMQMgmt is the stub the RabbitMq controller reads during the suite.
+// rabbitMQMgmt is the stub the RabbitMQ controller reads during the suite.
 // It is created once during setup, because the controller is handed its HTTP
 // client when the manager is built.
 var rabbitMQMgmt *rabbitMQManagementStub
