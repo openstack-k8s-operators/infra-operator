@@ -6,7 +6,8 @@
     github-check:
       jobs:
         - openstack-k8s-operators-content-provider:
-            irrelevant-files: &iha_irrelevant_files
+            irrelevant-files: &irrelevant_files
+              - ^docs/.*$
               - ^templates/instanceha/.*$
               - ^test/instanceha/.*$
             vars:
@@ -14,6 +15,6 @@
               cifmw_operator_build_golang_ct: "docker.io/library/golang:1.26"
               cifmw_operator_build_golang_alt_ct: "quay.rdoproject.org/openstack-k8s-operators/golang:1.26"
         - podified-multinode-edpm-deployment-crc:
-            irrelevant-files: *iha_irrelevant_files
+            irrelevant-files: *irrelevant_files
         - cifmw-crc-podified-edpm-baremetal:
-            irrelevant-files: *iha_irrelevant_files
+            irrelevant-files: *irrelevant_files
