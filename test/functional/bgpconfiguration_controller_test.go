@@ -1049,3 +1049,77 @@ var _ = Describe("BGPConfiguration containment", func() {
 		})
 	})
 })
+
+// A cluster can run several OpenStack control planes, each in its own namespace and
+// each listed in the operator's allowed namespaces. They all share one FRR namespace,
+// because frr-k8s only reconciles FRRConfigurations in its own, so each control plane
+// sees the others' configurations when it lists that namespace.
+var _ = Describe("BGPConfiguration with several control planes", func() {
+	var frrNS *corev1.Namespace
+	var frrCfgNameA, frrCfgNameB types.NamespacedName
+	var podNameA types.NamespacedName
+
+	BeforeEach(func() {
+		frrNS = th.CreateNamespace("openshift-frr-k8s-" + namespace)
+		UseFRRNamespace(frrNS.Name)
+
+		nodeFRRCfg := CreateFRRConfiguration(
+			types.NamespacedName{Namespace: frrNS.Name, Name: "worker-0"},
+			GetMetalLBFRRConfigurationSpec("worker-0"))
+		Expect(nodeFRRCfg).To(Not(BeNil()))
+		DeferCleanup(th.DeleteInstance, nodeFRRCfg)
+
+		namespaceA := "cp-a-" + namespace
+		namespaceB := "cp-b-" + namespace
+		th.CreateNamespace(namespaceA)
+		th.CreateNamespace(namespaceB)
+		bgpReconciler.AllowedNamespaces = []string{namespaceA, namespaceB}
+
+		for _, cpNamespace := range []string{namespaceA, namespaceB} {
+			nad := th.CreateNAD(types.NamespacedName{Namespace: cpNamespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(cpNamespace, GetBGPConfigurationSpec(""))
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName := types.NamespacedName{Namespace: cpNamespace, Name: uuid.New().String()}
+			pod := createLabelledPod(podName, nil, GetPodAnnotation(cpNamespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			frrCfgName := types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      cpNamespace + "-" + podName.Name,
+			}
+			if cpNamespace == namespaceA {
+				podNameA = podName
+				frrCfgNameA = frrCfgName
+			} else {
+				frrCfgNameB = frrCfgName
+			}
+		}
+
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, frrCfgNameA, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+			g.Expect(k8sClient.Get(ctx, frrCfgNameB, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("should keep advertising both of them", func() {
+		// Neither control plane may treat the other's FRRConfiguration as stale.
+		Consistently(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, frrCfgNameA, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+			g.Expect(k8sClient.Get(ctx, frrCfgNameB, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("should still remove its own stale FRRConfiguration without touching the other", func() {
+		th.DeleteInstance(th.GetPod(podNameA))
+
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, frrCfgNameA, &frrk8sv1.FRRConfiguration{})
+			g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+
+		Expect(k8sClient.Get(ctx, frrCfgNameB, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+	})
+})

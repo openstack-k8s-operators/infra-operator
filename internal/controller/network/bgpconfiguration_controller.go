@@ -622,23 +622,40 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 	return ctrl.Result{}, nil
 }
 
+// deleteStaleFRRConfigurations deletes the FRRConfigurations instance owns whose pod is
+// no longer in podNetworkDetailList, because it was deleted, completed, failed or went
+// unknown.
+//
+// frrConfigList holds every FRRConfiguration in the FRR namespace, which is shared: the
+// node configurations frr-k8s is given, and the configurations every other
+// BGPConfiguration on the cluster owns. Only the ones carrying this instance's owner
+// name and namespace are ours to delete. Without that check, two control planes in
+// different namespaces would each treat the other's configurations as stale, and delete
+// them in a loop.
 func (r *BGPConfigurationReconciler) deleteStaleFRRConfigurations(ctx context.Context, instance *networkv1.BGPConfiguration, podNetworkDetailList []bgp.PodDetail, frrConfigList *frrk8sv1.FRRConfigurationList, groupLabel string) error {
+	ownerNameLabel := labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration"))
+	ownerNamespaceLabel := labels.GetOwnerNameSpaceLabelSelector(labels.GetGroupLabel("bgpconfiguration"))
+
 	for _, cfg := range frrConfigList.Items {
 		frrLabels := cfg.GetLabels()
-		if _, ok := frrLabels[labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration"))]; ok {
-			if podName, ok := frrLabels[groupLabel+"/pod-name"]; ok {
-				f := func(p bgp.PodDetail) bool {
-					return p.Name == podName && p.Namespace == instance.Namespace
-				}
-				idx := slices.IndexFunc(podNetworkDetailList, f)
-				if idx < 0 {
-					// There is no pod in the namespace corrsponding to the FRRConfiguration, delete it
-					if err := r.Delete(ctx, &cfg); err != nil && !k8s_errors.IsNotFound(err) {
-						return fmt.Errorf("unable to delete FRRConfiguration %w", err)
-					}
-					r.GetLogger(ctx).Info(fmt.Sprintf("pod with name: %s either in state deleted, completed, failed or unknown, deleted FRRConfiguration %s", podName, cfg.Name))
-				}
+		if frrLabels[ownerNameLabel] != instance.Name || frrLabels[ownerNamespaceLabel] != instance.Namespace {
+			continue
+		}
+
+		podName, ok := frrLabels[groupLabel+"/pod-name"]
+		if !ok {
+			continue
+		}
+
+		f := func(p bgp.PodDetail) bool {
+			return p.Name == podName && p.Namespace == instance.Namespace
+		}
+		if slices.IndexFunc(podNetworkDetailList, f) < 0 {
+			// There is no pod in the namespace corrsponding to the FRRConfiguration, delete it
+			if err := r.Delete(ctx, &cfg); err != nil && !k8s_errors.IsNotFound(err) {
+				return fmt.Errorf("unable to delete FRRConfiguration %w", err)
 			}
+			r.GetLogger(ctx).Info(fmt.Sprintf("pod with name: %s either in state deleted, completed, failed or unknown, deleted FRRConfiguration %s", podName, cfg.Name))
 		}
 	}
 	return nil
