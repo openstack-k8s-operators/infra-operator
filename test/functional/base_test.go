@@ -1021,18 +1021,18 @@ func BGPConfigurationConditionGetter(name types.NamespacedName) condition.Condit
 // the duration of the current spec. A real deployment uses openshift-frr-k8s; each test
 // run needs a namespace of its own because envtest cannot delete namespaces.
 func UseFRRNamespace(namespace string) {
-	bgpReconciler.FRRMigrationNamespace = namespace
+	bgpReconciler.SetFRRMigrationNamespace(namespace)
 	ginkgo.DeferCleanup(func() {
-		bgpReconciler.FRRMigrationNamespace = ""
+		bgpReconciler.SetFRRMigrationNamespace("")
 	})
 }
 
 // UseLegacyFRRNamespace points the operator at namespace as the pre-OpenShift 4.20 FRR
 // namespace for the duration of the current spec. A real deployment uses metallb-system.
 func UseLegacyFRRNamespace(namespace string) {
-	bgpReconciler.LegacyMetalLBNamespace = namespace
+	bgpReconciler.SetLegacyMetalLBNamespace(namespace)
 	ginkgo.DeferCleanup(func() {
-		bgpReconciler.LegacyMetalLBNamespace = ""
+		bgpReconciler.SetLegacyMetalLBNamespace("")
 	})
 }
 

@@ -25,6 +25,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/api/equality"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
@@ -72,18 +73,49 @@ const DefaultAllowedNamespace = "openstack"
 // BGPConfigurationReconciler reconciles a BGPConfiguration object
 type BGPConfigurationReconciler struct {
 	client.Client
-	Kclient               kubernetes.Interface
-	Scheme                *runtime.Scheme
-	FRRMigrationNamespace string
-	// LegacyMetalLBNamespace is the FRR namespace used by clusters that predate
+	Kclient kubernetes.Interface
+	Scheme  *runtime.Scheme
+
+	// cfg guards the fields below. They are read from the reconcile loop, which runs
+	// concurrently with whoever configures the reconciler, so they are reached through
+	// their accessors rather than directly.
+	cfg sync.RWMutex
+	// frrMigrationNamespace is the FRR namespace used from OpenShift 4.20 on.
+	frrMigrationNamespace string
+	// legacyMetalLBNamespace is the FRR namespace used by clusters that predate
 	// OpenShift 4.20, where frr-k8s still lives in metallb-system.
-	LegacyMetalLBNamespace string
-	// AllowedNamespaces are the namespaces whose BGPConfigurations this operator
+	legacyMetalLBNamespace string
+	// allowedNamespaces are the namespaces whose BGPConfigurations this operator
 	// acts on. Reconciling a BGPConfiguration causes writes to the cluster's FRR
 	// namespace with the operator's cluster-wide permissions, so the set of
 	// namespaces allowed to trigger that is operator configuration, never
 	// something a BGPConfiguration can influence (CVE-2026-133354).
-	AllowedNamespaces []string
+	allowedNamespaces []string
+}
+
+// SetFRRMigrationNamespace overrides the namespace the operator treats as the
+// OpenShift 4.20 and later FRR namespace.
+func (r *BGPConfigurationReconciler) SetFRRMigrationNamespace(namespace string) {
+	r.cfg.Lock()
+	defer r.cfg.Unlock()
+	r.frrMigrationNamespace = namespace
+}
+
+// SetLegacyMetalLBNamespace overrides the namespace the operator treats as the
+// pre-OpenShift 4.20 FRR namespace.
+func (r *BGPConfigurationReconciler) SetLegacyMetalLBNamespace(namespace string) {
+	r.cfg.Lock()
+	defer r.cfg.Unlock()
+	r.legacyMetalLBNamespace = namespace
+}
+
+// SetAllowedNamespaces overrides the namespaces whose BGPConfigurations are
+// reconciled. The list is copied, so a later change to the caller's slice does not
+// reach the reconcile loop.
+func (r *BGPConfigurationReconciler) SetAllowedNamespaces(namespaces []string) {
+	r.cfg.Lock()
+	defer r.cfg.Unlock()
+	r.allowedNamespaces = slices.Clone(namespaces)
 }
 
 // GetLogger returns a logger object with a prefix of "controller.name" and additional controller context fields
@@ -111,15 +143,19 @@ func (r *BGPConfigurationReconciler) getFRRConfigurationNamespace(ctx context.Co
 }
 
 func (r *BGPConfigurationReconciler) getFRRMigrationNamespace() string {
-	if r.FRRMigrationNamespace != "" {
-		return r.FRRMigrationNamespace
+	r.cfg.RLock()
+	defer r.cfg.RUnlock()
+	if r.frrMigrationNamespace != "" {
+		return r.frrMigrationNamespace
 	}
 	return bgp.OpenShiftFRRNamespace
 }
 
 func (r *BGPConfigurationReconciler) getLegacyMetalLBNamespace() string {
-	if r.LegacyMetalLBNamespace != "" {
-		return r.LegacyMetalLBNamespace
+	r.cfg.RLock()
+	defer r.cfg.RUnlock()
+	if r.legacyMetalLBNamespace != "" {
+		return r.legacyMetalLBNamespace
 	}
 	return bgp.LegacyMetalLBNamespace
 }
@@ -130,8 +166,12 @@ func (r *BGPConfigurationReconciler) getLegacyMetalLBNamespace() string {
 // never explicitly configured still refuses to act on a BGPConfiguration a tenant
 // created in their own project.
 func (r *BGPConfigurationReconciler) getAllowedNamespaces() []string {
-	if len(r.AllowedNamespaces) > 0 {
-		return r.AllowedNamespaces
+	r.cfg.RLock()
+	configured := slices.Clone(r.allowedNamespaces)
+	r.cfg.RUnlock()
+
+	if len(configured) > 0 {
+		return configured
 	}
 	if allowed := splitNamespaceList(os.Getenv("BGP_ALLOWED_NAMESPACES")); len(allowed) > 0 {
 		return allowed
@@ -476,28 +516,15 @@ func (r *BGPConfigurationReconciler) reconcileDelete(ctx context.Context, instan
 	return r.releaseFRRConfigurations(ctx, instance, helper)
 }
 
-// releaseFRRConfigurations deletes every FRRConfiguration owned by instance, in the
-// FRR namespace in use and in the legacy namespace a previous cluster version may have
-// left configurations behind in, and then removes the finalizer. The finalizer is kept
-// if a deletion fails, so the next reconcile retries rather than orphaning
-// configurations that would keep advertising their routes.
+// releaseFRRConfigurations deletes every FRRConfiguration owned by instance, wherever
+// it is, and then removes the finalizer. The finalizer is kept if a deletion fails, so
+// the next reconcile retries rather than orphaning configurations that would keep
+// advertising their routes.
 func (r *BGPConfigurationReconciler) releaseFRRConfigurations(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
 	Log := r.GetLogger(ctx)
 
-	frrNamespace, err := r.getFRRConfigurationNamespace(ctx)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to determine FRR namespace: %w", err)
-	}
-
-	if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, frrNamespace); err != nil {
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance); err != nil {
 		return ctrl.Result{}, err
-	}
-
-	legacyNS := r.getLegacyMetalLBNamespace()
-	if frrNamespace != legacyNS {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, legacyNS); err != nil {
-			return ctrl.Result{}, err
-		}
 	}
 
 	// Everything this instance owns is gone, so the finalizer can be released.
@@ -613,12 +640,13 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 		return ctrl.Result{}, err
 	}
 
-	// Clean up FRRConfigurations from the legacy metallb-system namespace (pre-OpenShift 4.20)
-	legacyNS := r.getLegacyMetalLBNamespace()
-	if frrNamespace != legacyNS {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, legacyNS); err != nil {
-			Log.Error(err, "Failed to cleanup legacy FRRConfigurations from namespace", "namespace", legacyNS)
-		}
+	// Withdraw anything this instance owns outside the FRR namespace now in use: the
+	// legacy metallb-system namespace on a cluster that predates OpenShift 4.20, and
+	// the namespace spec.frrConfigurationNamespace named back when that field was
+	// honoured.
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance, frrNamespace); err != nil {
+		Log.Error(err, "Failed to clean up FRRConfigurations outside the FRR namespace in use",
+			"frrNamespace", frrNamespace)
 	}
 
 	Log.Info("Reconciled Service successfully")
@@ -664,25 +692,44 @@ func (r *BGPConfigurationReconciler) deleteStaleFRRConfigurations(ctx context.Co
 	return nil
 }
 
-func (r *BGPConfigurationReconciler) cleanupOldNamespaceFRRConfigurations(
+// deleteOwnedFRRConfigurations deletes the FRRConfigurations instance owns in every
+// namespace, apart from those in keepNamespaces.
+//
+// The search is by owner label rather than by a list of namespaces to look in, because
+// the namespace a configuration was written to is not always one the operator would
+// choose now. Earlier versions wrote to the namespace named in
+// spec.frrConfigurationNamespace, which is now ignored, and that field may since have
+// been edited to something else again. Anything carrying this instance's owner labels
+// is this instance's to withdraw, wherever an earlier version happened to put it, and
+// leaving one behind means it keeps advertising its routes.
+func (r *BGPConfigurationReconciler) deleteOwnedFRRConfigurations(
 	ctx context.Context,
 	instance *networkv1.BGPConfiguration,
-	oldNamespace string,
+	keepNamespaces ...string,
 ) error {
 	Log := r.GetLogger(ctx)
-	Log.Info("Cleaning up old FRRConfigurations", "namespace", oldNamespace)
 
-	err := r.DeleteAllOf(
-		ctx,
-		&frrk8sv1.FRRConfiguration{},
-		client.InNamespace(oldNamespace),
-		client.MatchingLabels{
-			labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration")):      instance.Name,
-			labels.GetOwnerNameSpaceLabelSelector(labels.GetGroupLabel("bgpconfiguration")): instance.Namespace,
-		},
-	)
-	if err != nil && !k8s_errors.IsNotFound(err) {
-		return fmt.Errorf("error DeleteAllOf FRRConfiguration in old namespace %s: %w", oldNamespace, err)
+	groupLabel := labels.GetGroupLabel("bgpconfiguration")
+	frrConfigList := &frrk8sv1.FRRConfigurationList{}
+	err := r.List(ctx, frrConfigList, client.MatchingLabels{
+		labels.GetOwnerNameLabelSelector(groupLabel):      instance.Name,
+		labels.GetOwnerNameSpaceLabelSelector(groupLabel): instance.Namespace,
+	})
+	if err != nil {
+		return fmt.Errorf("unable to retrieve owned FRRConfigurationList: %w", err)
+	}
+
+	for i := range frrConfigList.Items {
+		cfg := &frrConfigList.Items[i]
+		if slices.Contains(keepNamespaces, cfg.Namespace) {
+			continue
+		}
+
+		if err := r.Delete(ctx, cfg); err != nil && !k8s_errors.IsNotFound(err) {
+			return fmt.Errorf("unable to delete FRRConfiguration %s/%s: %w", cfg.Namespace, cfg.Name, err)
+		}
+		Log.Info("Deleted owned FRRConfiguration outside the FRR namespace in use",
+			"namespace", cfg.Namespace, "name", cfg.Name)
 	}
 
 	return nil

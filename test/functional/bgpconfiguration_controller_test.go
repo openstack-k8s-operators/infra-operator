@@ -958,7 +958,7 @@ var _ = Describe("BGPConfiguration containment", func() {
 		It("should withdraw the FRRConfigurations it had created", func() {
 			// An operator upgrade that introduces the allowlist, or a change to it,
 			// has to take the already advertised routes back down.
-			bgpReconciler.AllowedNamespaces = []string{"some-other-namespace"}
+			bgpReconciler.SetAllowedNamespaces([]string{"some-other-namespace"})
 
 			bgpcfg := GetBGPConfiguration(bgpcfgName)
 			bgpcfg.Annotations = map[string]string{"trigger-reconcile": "true"}
@@ -1073,7 +1073,7 @@ var _ = Describe("BGPConfiguration with several control planes", func() {
 		namespaceB := "cp-b-" + namespace
 		th.CreateNamespace(namespaceA)
 		th.CreateNamespace(namespaceB)
-		bgpReconciler.AllowedNamespaces = []string{namespaceA, namespaceB}
+		bgpReconciler.SetAllowedNamespaces([]string{namespaceA, namespaceB})
 
 		for _, cpNamespace := range []string{namespaceA, namespaceB} {
 			nad := th.CreateNAD(types.NamespacedName{Namespace: cpNamespace, Name: "internalapi"}, GetNADSpec())
@@ -1121,5 +1121,92 @@ var _ = Describe("BGPConfiguration with several control planes", func() {
 		}, timeout, interval).Should(Succeed())
 
 		Expect(k8sClient.Get(ctx, frrCfgNameB, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+	})
+})
+
+// Earlier versions wrote FRRConfigurations to the namespace named in
+// spec.frrConfigurationNamespace. That field is ignored now, so an upgraded operator
+// would never look there again, and anything left behind would keep advertising its
+// routes forever. The owner labels are what make those objects findable.
+var _ = Describe("BGPConfiguration upgraded from a spec-declared FRR namespace", func() {
+	var frrNS *corev1.Namespace
+	var strandedNS *corev1.Namespace
+	var bgpcfg client.Object
+	var bgpcfgName types.NamespacedName
+	var podFrrName, strandedName types.NamespacedName
+
+	BeforeEach(func() {
+		frrNS = th.CreateNamespace("openshift-frr-k8s-" + namespace)
+		UseFRRNamespace(frrNS.Name)
+
+		nodeFRRCfg := CreateFRRConfiguration(
+			types.NamespacedName{Namespace: frrNS.Name, Name: "worker-0"},
+			GetMetalLBFRRConfigurationSpec("worker-0"))
+		Expect(nodeFRRCfg).To(Not(BeNil()))
+		DeferCleanup(th.DeleteInstance, nodeFRRCfg)
+
+		nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
+		DeferCleanup(th.DeleteInstance, nad)
+
+		bgpcfg = CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
+		bgpcfgName = types.NamespacedName{Name: bgpcfg.GetName(), Namespace: bgpcfg.GetNamespace()}
+
+		podName := types.NamespacedName{Namespace: namespace, Name: uuid.New().String()}
+		pod := createLabelledPod(podName, nil, GetPodAnnotation(namespace))
+		DeferCleanup(th.DeleteInstance, pod)
+
+		podFrrName = types.NamespacedName{
+			Namespace: frrNS.Name,
+			Name:      podName.Namespace + "-" + podName.Name,
+		}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		// stand in for what an earlier operator wrote to the namespace the spec named
+		strandedNS = th.CreateNamespace("custom-frr-" + namespace)
+		strandedName = types.NamespacedName{Namespace: strandedNS.Name, Name: podFrrName.Name}
+		stranded := CreateFRRConfiguration(strandedName, GetMetalLBFRRConfigurationSpec("worker-0"))
+		Expect(stranded).To(Not(BeNil()))
+
+		groupLabel := "bgpconfiguration.openstack.org"
+		frr := &frrk8sv1.FRRConfiguration{}
+		Eventually(func(g Gomega) {
+			g.Expect(k8sClient.Get(ctx, strandedName, frr)).Should(Succeed())
+			frr.Labels = map[string]string{
+				groupLabel + "/name":      bgpcfgName.Name,
+				groupLabel + "/namespace": bgpcfgName.Namespace,
+				groupLabel + "/pod-name":  podName.Name,
+			}
+			g.Expect(k8sClient.Update(ctx, frr)).Should(Succeed())
+		}, timeout, interval).Should(Succeed())
+	})
+
+	It("should withdraw it while the BGPConfiguration is still active", func() {
+		// touch the CR so a reconcile runs after the stranded object exists
+		Eventually(func(g Gomega) {
+			cr := GetBGPConfiguration(bgpcfgName)
+			cr.Annotations = map[string]string{"trigger-reconcile": "true"}
+			g.Expect(k8sClient.Update(ctx, cr)).Should(Succeed())
+		}, timeout, interval).Should(Succeed())
+
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, strandedName, &frrk8sv1.FRRConfiguration{})
+			g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
+
+		// the one in the namespace actually in use stays
+		Expect(k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+	})
+
+	It("should withdraw it when the BGPConfiguration is deleted", func() {
+		th.DeleteInstance(bgpcfg)
+
+		Eventually(func(g Gomega) {
+			err := k8sClient.Get(ctx, strandedName, &frrk8sv1.FRRConfiguration{})
+			g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			err = k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})
+			g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+		}, timeout, interval).Should(Succeed())
 	})
 })

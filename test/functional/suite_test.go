@@ -368,8 +368,8 @@ var _ = BeforeEach(func() {
 	// The BGPConfiguration controller only acts on namespaces the deployment
 	// allows, which in a real deployment is the control-plane namespace. Each
 	// test run gets a fresh random namespace, so allow that one.
-	bgpReconciler.AllowedNamespaces = []string{namespace}
+	bgpReconciler.SetAllowedNamespaces([]string{namespace})
 	DeferCleanup(func() {
-		bgpReconciler.AllowedNamespaces = nil
+		bgpReconciler.SetAllowedNamespaces(nil)
 	})
 })
