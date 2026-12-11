@@ -73,8 +73,12 @@ const DefaultAllowedNamespace = "openstack"
 // BGPConfigurationReconciler reconciles a BGPConfiguration object
 type BGPConfigurationReconciler struct {
 	client.Client
-	Kclient kubernetes.Interface
-	Scheme  *runtime.Scheme
+	// APIReader reads from the API server, bypassing the informer cache. It is
+	// used for reads a stale cache would turn into a wrong one-shot decision,
+	// and is set in SetupWithManager when not provided at construction.
+	APIReader client.Reader
+	Kclient   kubernetes.Interface
+	Scheme    *runtime.Scheme
 
 	// cfg guards the fields below. They are read from the reconcile loop, which runs
 	// concurrently with whoever configures the reconciler, so they are reached through
@@ -293,6 +297,10 @@ func (r *BGPConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 // SetupWithManager sets up the controller with the Manager.
 func (r *BGPConfigurationReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
 	Log := r.GetLogger(ctx)
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
+
 	podFN := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 		result := []reconcile.Request{}
 
@@ -520,10 +528,17 @@ func (r *BGPConfigurationReconciler) reconcileDelete(ctx context.Context, instan
 // it is, and then removes the finalizer. The finalizer is kept if a deletion fails, so
 // the next reconcile retries rather than orphaning configurations that would keep
 // advertising their routes.
+//
+// The owned FRRConfigurations are discovered through the API server rather than the
+// informer cache. Creating an FRRConfiguration is a direct API write, so the FRR
+// informer can still be unaware of an object this operator just created when the
+// instance is deleted. A cached list that misses it would release the finalizer and
+// leave the object behind, and with the BGPConfiguration gone no later event retries
+// the withdrawal.
 func (r *BGPConfigurationReconciler) releaseFRRConfigurations(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
 	Log := r.GetLogger(ctx)
 
-	if err := r.deleteOwnedFRRConfigurations(ctx, instance); err != nil {
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance, r.releaseReader()); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -532,6 +547,17 @@ func (r *BGPConfigurationReconciler) releaseFRRConfigurations(ctx context.Contex
 	Log.Info("Released all owned FRRConfigurations successfully")
 
 	return ctrl.Result{}, nil
+}
+
+// releaseReader returns the client the release path discovers owned
+// FRRConfigurations through. It falls back to the cached client when no API reader
+// is configured, as for a reconciler constructed directly instead of through
+// SetupWithManager.
+func (r *BGPConfigurationReconciler) releaseReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
 }
 
 func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
@@ -644,7 +670,7 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 	// legacy metallb-system namespace on a cluster that predates OpenShift 4.20, and
 	// the namespace spec.frrConfigurationNamespace named back when that field was
 	// honoured.
-	if err := r.deleteOwnedFRRConfigurations(ctx, instance, frrNamespace); err != nil {
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance, r.Client, frrNamespace); err != nil {
 		Log.Error(err, "Failed to clean up FRRConfigurations outside the FRR namespace in use",
 			"frrNamespace", frrNamespace)
 	}
@@ -695,6 +721,10 @@ func (r *BGPConfigurationReconciler) deleteStaleFRRConfigurations(ctx context.Co
 // deleteOwnedFRRConfigurations deletes the FRRConfigurations instance owns in every
 // namespace, apart from those in keepNamespaces.
 //
+// discover reads the list of owned FRRConfigurations. The release path passes an
+// uncached reader, where a stale list would produce a wrong one-shot decision;
+// callers that reconcile again on later events can pass the cached client.
+//
 // The search is by owner label rather than by a list of namespaces to look in, because
 // the namespace a configuration was written to is not always one the operator would
 // choose now. Earlier versions wrote to the namespace named in
@@ -705,13 +735,14 @@ func (r *BGPConfigurationReconciler) deleteStaleFRRConfigurations(ctx context.Co
 func (r *BGPConfigurationReconciler) deleteOwnedFRRConfigurations(
 	ctx context.Context,
 	instance *networkv1.BGPConfiguration,
+	discover client.Reader,
 	keepNamespaces ...string,
 ) error {
 	Log := r.GetLogger(ctx)
 
 	groupLabel := labels.GetGroupLabel("bgpconfiguration")
 	frrConfigList := &frrk8sv1.FRRConfigurationList{}
-	err := r.List(ctx, frrConfigList, client.MatchingLabels{
+	err := discover.List(ctx, frrConfigList, client.MatchingLabels{
 		labels.GetOwnerNameLabelSelector(groupLabel):      instance.Name,
 		labels.GetOwnerNameSpaceLabelSelector(groupLabel): instance.Namespace,
 	})
