@@ -152,6 +152,45 @@ class TestResolveHostnamePacket(unittest.TestCase):
         self.assertIsNone(result)
 
 
+class TestHeartbeatMetrics(unittest.TestCase):
+    def setUp(self):
+        self.service = instanceha.InstanceHAService(make_mock_config(CHECK_HEARTBEAT=True, HEARTBEAT_TIMEOUT=120))
+        self.service.heartbeat_listener_start_time = 100
+        self.service.heartbeat_hosts_timestamp.update({'healthy': 295, 'stale': 179})
+        instanceha.HEARTBEAT_PRESENT.clear()
+
+    def tearDown(self):
+        instanceha.HEARTBEAT_PRESENT.clear()
+        self.service.processing_executor.shutdown(wait=True)
+
+    def value(self, host):
+        return next(
+            (sample.value for metric in instanceha.HEARTBEAT_PRESENT.collect()
+             for sample in metric.samples if sample.labels.get('host') == host), None)
+
+    @patch('instanceha.time.monotonic', return_value=300)
+    def test_present_missing_never_seen_and_removed(self, _):
+        hosts = [Mock(host=name) for name in ('healthy.example.com', 'stale', 'never')]
+        instanceha._update_heartbeat_metrics(self.service, hosts)
+        self.assertEqual(self.value('healthy.example.com'), 1)
+        self.assertEqual(self.value('stale'), 0)
+        self.assertEqual(self.value('never'), 0)
+        instanceha._update_heartbeat_metrics(self.service, hosts[:1])
+        self.assertIsNone(self.value('stale'))
+        self.assertIsNone(self.value('never'))
+
+    @patch('instanceha.time.monotonic', return_value=200)
+    def test_grace_period_and_disabled_do_not_emit(self, _):
+        instanceha.HEARTBEAT_PRESENT.labels(host='old').set(1)
+        instanceha._update_heartbeat_metrics(self.service, [Mock(host='never')])
+        self.assertIsNone(self.value('old'))
+        self.assertIsNone(self.value('never'))
+        self.service.config = make_mock_config(CHECK_HEARTBEAT=False)
+        instanceha.HEARTBEAT_PRESENT.labels(host='old').set(1)
+        instanceha._update_heartbeat_metrics(self.service, [Mock(host='never')])
+        self.assertIsNone(self.value('old'))
+
+
 class TestFilterReachableHosts(unittest.TestCase):
     """Test _filter_reachable_hosts heartbeat filtering logic."""
 
