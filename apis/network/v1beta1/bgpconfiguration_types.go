@@ -41,10 +41,9 @@ type BGPConfigurationSpec struct {
 	// FRRConfigurations it drives are written with the operator's cluster-wide
 	// permissions, so letting the resource name its own target namespace would let
 	// any user who can create a BGPConfiguration write BGP routing configuration
-	// into a namespace they have no access to (CVE-2026-133354). The target
-	// namespace is taken from the operator configuration instead:
-	// FRR_MIGRATION_NAMESPACE (default openshift-frr-k8s) when that namespace exists
-	// on the cluster, and FRR_LEGACY_NAMESPACE (default metallb-system) otherwise.
+	// into a namespace they have no access to (CVE-2026-133354). The operator
+	// determines the namespace itself: openshift-frr-k8s when that namespace exists
+	// on the cluster, and metallb-system otherwise.
 	FRRConfigurationNamespace string `json:"frrConfigurationNamespace"`
 
 	// +kubebuilder:validation:Optional

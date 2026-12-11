@@ -65,14 +65,6 @@ spec:
           - --health-probe-bind-address=:8081
         image: controller:latest
         name: manager
-        env:
-          # Namespaces whose BGPConfigurations this operator acts on, comma separated.
-          # Reconciling one makes the operator write BGP routing configuration into the
-          # cluster's FRR namespace with its cluster-wide permissions, so this must list
-          # only namespaces the OpenStack control plane is deployed to. Set it to match
-          # your control-plane namespace if it is not the default.
-          - name: BGP_ALLOWED_NAMESPACES
-            value: openstack
         ports: []
         securityContext:
           allowPrivilegeEscalation: false

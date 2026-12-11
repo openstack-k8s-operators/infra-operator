@@ -58,6 +58,15 @@ import (
 // DefaultAllowedNamespace is the namespace BGPConfigurations are reconciled in when
 // the BGP_ALLOWED_NAMESPACES environment variable is not set. It is the namespace the
 // OpenStack control plane is deployed to by default.
+//
+// This is the effective value in a real deployment today. infra-operator is not
+// installed standalone: openstack-operator renders this operator's Deployment, and
+// the environment it sets there is built in its own applyOperator, which does not
+// pass BGP_ALLOWED_NAMESPACES through and exposes no way for an administrator to add
+// it. Reading the variable here is what a patch to openstack-operator needs in order
+// to set it, so a deployment whose control plane is not in this namespace can be
+// configured without another infra-operator release. Until that lands, a control
+// plane in a different namespace needs this default changed.
 const DefaultAllowedNamespace = "openstack"
 
 // BGPConfigurationReconciler reconciles a BGPConfiguration object
@@ -105,18 +114,12 @@ func (r *BGPConfigurationReconciler) getFRRMigrationNamespace() string {
 	if r.FRRMigrationNamespace != "" {
 		return r.FRRMigrationNamespace
 	}
-	if env := os.Getenv("FRR_MIGRATION_NAMESPACE"); env != "" {
-		return env
-	}
 	return bgp.OpenShiftFRRNamespace
 }
 
 func (r *BGPConfigurationReconciler) getLegacyMetalLBNamespace() string {
 	if r.LegacyMetalLBNamespace != "" {
 		return r.LegacyMetalLBNamespace
-	}
-	if env := os.Getenv("FRR_LEGACY_NAMESPACE"); env != "" {
-		return env
 	}
 	return bgp.LegacyMetalLBNamespace
 }
