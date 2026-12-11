@@ -19,6 +19,9 @@ package v1beta1
 // Label keys used by API objects and controllers.
 const (
 	// PredictableIPLabel is the label used to mark pods with predictable IP addresses
-	// that should be advertised via BGP
+	// that should be advertised via BGP. The value becomes an advertised BGP prefix
+	// as-is, so it is only read from pods in a namespace the operator is configured
+	// to allow BGPConfigurations in, and only when it parses as an IP address
+	// (CVE-2026-133354).
 	PredictableIPLabel = "predictableip"
 )

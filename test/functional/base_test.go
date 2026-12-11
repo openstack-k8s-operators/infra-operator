@@ -998,6 +998,10 @@ func GetBGPConfiguration(name types.NamespacedName) *networkv1.BGPConfiguration 
 	return instance
 }
 
+// GetBGPConfigurationSpec returns a BGPConfiguration spec. Note that
+// frrConfigurationNamespace is deprecated and ignored by the controller - the
+// namespace FRRConfigurations are written to comes from the operator configuration,
+// which tests set through UseFRRNamespace.
 func GetBGPConfigurationSpec(namespace string) map[string]any {
 	if namespace != "" {
 		return map[string]any{
@@ -1005,6 +1009,32 @@ func GetBGPConfigurationSpec(namespace string) map[string]any {
 		}
 	}
 	return map[string]any{}
+}
+
+// BGPConfigurationConditionGetter -
+func BGPConfigurationConditionGetter(name types.NamespacedName) condition.Conditions {
+	instance := GetBGPConfiguration(name)
+	return instance.Status.Conditions
+}
+
+// UseFRRNamespace points the operator at namespace as the cluster's FRR namespace for
+// the duration of the current spec. It stands in for FRR_MIGRATION_NAMESPACE on a real
+// deployment, and exists because each test run needs a namespace of its own while
+// envtest cannot delete namespaces.
+func UseFRRNamespace(namespace string) {
+	bgpReconciler.FRRMigrationNamespace = namespace
+	ginkgo.DeferCleanup(func() {
+		bgpReconciler.FRRMigrationNamespace = ""
+	})
+}
+
+// UseLegacyFRRNamespace points the operator at namespace as the pre-OpenShift 4.20 FRR
+// namespace for the duration of the current spec, standing in for FRR_LEGACY_NAMESPACE.
+func UseLegacyFRRNamespace(namespace string) {
+	bgpReconciler.LegacyMetalLBNamespace = namespace
+	ginkgo.DeferCleanup(func() {
+		bgpReconciler.LegacyMetalLBNamespace = ""
+	})
 }
 
 // CreatePodRemediator creates a PodRemediator test resource.

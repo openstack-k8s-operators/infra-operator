@@ -21,6 +21,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"os"
 	"slices"
 	"strings"
 
@@ -53,13 +55,26 @@ import (
 	bgp "github.com/openstack-k8s-operators/infra-operator/internal/bgp"
 )
 
+// DefaultAllowedNamespace is the namespace BGPConfigurations are reconciled in when
+// the BGP_ALLOWED_NAMESPACES environment variable is not set. It is the namespace the
+// OpenStack control plane is deployed to by default.
+const DefaultAllowedNamespace = "openstack"
+
 // BGPConfigurationReconciler reconciles a BGPConfiguration object
 type BGPConfigurationReconciler struct {
 	client.Client
-	Kclient                kubernetes.Interface
-	Scheme                 *runtime.Scheme
-	FRRMigrationNamespace  string
+	Kclient               kubernetes.Interface
+	Scheme                *runtime.Scheme
+	FRRMigrationNamespace string
+	// LegacyMetalLBNamespace is the FRR namespace used by clusters that predate
+	// OpenShift 4.20, where frr-k8s still lives in metallb-system.
 	LegacyMetalLBNamespace string
+	// AllowedNamespaces are the namespaces whose BGPConfigurations this operator
+	// acts on. Reconciling a BGPConfiguration causes writes to the cluster's FRR
+	// namespace with the operator's cluster-wide permissions, so the set of
+	// namespaces allowed to trigger that is operator configuration, never
+	// something a BGPConfiguration can influence (CVE-2026-133354).
+	AllowedNamespaces []string
 }
 
 // GetLogger returns a logger object with a prefix of "controller.name" and additional controller context fields
@@ -67,9 +82,31 @@ func (r *BGPConfigurationReconciler) GetLogger(ctx context.Context) logr.Logger 
 	return log.FromContext(ctx).WithName("Controllers").WithName("BGPConfiguration")
 }
 
+// splitNamespaceList parses a comma separated namespace list, dropping empty entries.
+func splitNamespaceList(list string) []string {
+	parts := strings.Split(list, ",")
+	namespaces := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if v := strings.TrimSpace(p); v != "" {
+			namespaces = append(namespaces, v)
+		}
+	}
+	return namespaces
+}
+
+// getFRRConfigurationNamespace returns the namespace FRRConfigurations are written to.
+// It is operator configuration only - see BGPConfigurationSpec.FRRConfigurationNamespace
+// for why the resource itself has no say in it.
+func (r *BGPConfigurationReconciler) getFRRConfigurationNamespace(ctx context.Context) (string, error) {
+	return bgp.GetFRRConfigurationNamespace(ctx, r.Client, r.getFRRMigrationNamespace(), r.getLegacyMetalLBNamespace())
+}
+
 func (r *BGPConfigurationReconciler) getFRRMigrationNamespace() string {
 	if r.FRRMigrationNamespace != "" {
 		return r.FRRMigrationNamespace
+	}
+	if env := os.Getenv("FRR_MIGRATION_NAMESPACE"); env != "" {
+		return env
 	}
 	return bgp.OpenShiftFRRNamespace
 }
@@ -78,7 +115,29 @@ func (r *BGPConfigurationReconciler) getLegacyMetalLBNamespace() string {
 	if r.LegacyMetalLBNamespace != "" {
 		return r.LegacyMetalLBNamespace
 	}
+	if env := os.Getenv("FRR_LEGACY_NAMESPACE"); env != "" {
+		return env
+	}
 	return bgp.LegacyMetalLBNamespace
+}
+
+// getAllowedNamespaces returns the namespaces whose BGPConfigurations are reconciled.
+// The list is never empty: an unset or blank BGP_ALLOWED_NAMESPACES falls back to
+// DefaultAllowedNamespace rather than to "every namespace", so a deployment that was
+// never explicitly configured still refuses to act on a BGPConfiguration a tenant
+// created in their own project.
+func (r *BGPConfigurationReconciler) getAllowedNamespaces() []string {
+	if len(r.AllowedNamespaces) > 0 {
+		return r.AllowedNamespaces
+	}
+	if allowed := splitNamespaceList(os.Getenv("BGP_ALLOWED_NAMESPACES")); len(allowed) > 0 {
+		return allowed
+	}
+	return []string{DefaultAllowedNamespace}
+}
+
+func (r *BGPConfigurationReconciler) isAllowedNamespace(ns string) bool {
+	return slices.Contains(r.getAllowedNamespaces(), ns)
 }
 
 //+kubebuilder:rbac:groups=network.openstack.org,resources=bgpconfigurations,verbs=get;list;watch;create;update;patch;delete
@@ -165,6 +224,14 @@ func (r *BGPConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 	)
 
 	instance.Status.Conditions.Init(&cl)
+
+	// Reconciling a BGPConfiguration makes the operator write FRRConfigurations into
+	// the cluster's FRR namespace using its cluster-wide permissions, so only
+	// BGPConfigurations in namespaces the deployment allows are acted on
+	// (CVE-2026-133354).
+	if !r.isAllowedNamespace(instance.Namespace) {
+		return r.reconcileDisallowedNamespace(ctx, instance, helper)
+	}
 
 	// If we're not deleting this and the service object doesn't have our finalizer, add it.
 	if instance.DeletionTimestamp.IsZero() && controllerutil.AddFinalizer(instance, helper.GetFinalizer()) || isNewInstance {
@@ -255,6 +322,11 @@ func (r *BGPConfigurationReconciler) SetupWithManager(ctx context.Context, mgr c
 
 	// 'UpdateFunc', 'DeleteFunc' and 'CreateFunc' used to judge if a event about the object is
 	// what we want. If that is true, the event will be processed by the reconciler.
+	//
+	// Both the NAD annotation and the predictableip label have to be watched: a pod
+	// carrying only the label still gets an FRRConfiguration in getPodNetworkDetails,
+	// so filtering the label out here would leave its routes unannounced on create and,
+	// worse, still announced after the pod is gone.
 	pPod := predicate.Funcs{
 		UpdateFunc: func(e event.UpdateEvent) bool {
 			// Skip if
@@ -366,46 +438,68 @@ func (r *BGPConfigurationReconciler) SetupWithManager(ctx context.Context, mgr c
 		Complete(r)
 }
 
+// reconcileDisallowedNamespace handles a BGPConfiguration in a namespace the deployment
+// does not allow. It reports why nothing happens, and if the resource was reconciled
+// before the namespace stopped being allowed - an operator upgrade that adds the
+// allowlist, or a change to it - withdraws the FRRConfigurations it created so the
+// routes they advertise stop being announced, then releases the finalizer.
+func (r *BGPConfigurationReconciler) reconcileDisallowedNamespace(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
+	Log := r.GetLogger(ctx)
+	allowed := r.getAllowedNamespaces()
+	Log.Info("Ignoring BGPConfiguration, its namespace is not allowed",
+		"namespace", instance.Namespace, "allowedNamespaces", allowed)
+
+	instance.Status.Conditions.Set(condition.FalseCondition(
+		condition.ReadyCondition,
+		condition.ErrorReason,
+		condition.SeverityError,
+		"BGPConfiguration is ignored: namespace %s is not in the operator's allowed namespaces [%s]. "+
+			"Set BGP_ALLOWED_NAMESPACES on the operator deployment to change which namespaces are allowed.",
+		instance.Namespace, strings.Join(allowed, ", ")))
+
+	// Nothing was ever created for a resource that does not carry our finalizer,
+	// so there is nothing to withdraw and no reason to touch the FRR namespace.
+	if !controllerutil.ContainsFinalizer(instance, helper.GetFinalizer()) {
+		return ctrl.Result{}, nil
+	}
+
+	return r.releaseFRRConfigurations(ctx, instance, helper)
+}
+
 func (r *BGPConfigurationReconciler) reconcileDelete(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
 	Log := r.GetLogger(ctx)
 	Log.Info("Reconciling Service delete")
 
-	frrNamespace, err := bgp.GetFRRConfigurationNamespace(ctx, r.Client, r.getFRRMigrationNamespace(), instance.Spec.FRRConfigurationNamespace)
+	return r.releaseFRRConfigurations(ctx, instance, helper)
+}
+
+// releaseFRRConfigurations deletes every FRRConfiguration owned by instance, in the
+// FRR namespace in use and in the legacy namespace a previous cluster version may have
+// left configurations behind in, and then removes the finalizer. The finalizer is kept
+// if a deletion fails, so the next reconcile retries rather than orphaning
+// configurations that would keep advertising their routes.
+func (r *BGPConfigurationReconciler) releaseFRRConfigurations(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
+	Log := r.GetLogger(ctx)
+
+	frrNamespace, err := r.getFRRConfigurationNamespace(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("unable to determine FRR namespace: %w", err)
 	}
 
-	// Delete all FRRConfiguration in the determined namespace,
-	// which have the correct owner and ownernamespace label
-	err = r.DeleteAllOf(
-		ctx,
-		&frrk8sv1.FRRConfiguration{},
-		client.InNamespace(frrNamespace),
-		client.MatchingLabels{
-			labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration")):      instance.Name,
-			labels.GetOwnerNameSpaceLabelSelector(labels.GetGroupLabel("bgpconfiguration")): instance.Namespace,
-		},
-	)
-	if err != nil && !k8s_errors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("error DeleteAllOf FRRConfiguration: %w", err)
-	}
-
-	if frrNamespace != instance.Spec.FRRConfigurationNamespace {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, instance.Spec.FRRConfigurationNamespace); err != nil {
-			return ctrl.Result{}, fmt.Errorf("error cleaning up FRRConfigurations from old namespace %s: %w", instance.Spec.FRRConfigurationNamespace, err)
-		}
+	if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, frrNamespace); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	legacyNS := r.getLegacyMetalLBNamespace()
 	if frrNamespace != legacyNS {
 		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, legacyNS); err != nil {
-			return ctrl.Result{}, fmt.Errorf("error cleaning up FRRConfigurations from legacy namespace %s: %w", legacyNS, err)
+			return ctrl.Result{}, err
 		}
 	}
 
-	// Service is deleted so remove the finalizer.
+	// Everything this instance owns is gone, so the finalizer can be released.
 	controllerutil.RemoveFinalizer(instance, helper.GetFinalizer())
-	Log.Info("Reconciled Service delete successfully")
+	Log.Info("Released all owned FRRConfigurations successfully")
 
 	return ctrl.Result{}, nil
 }
@@ -414,7 +508,7 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 	Log := r.GetLogger(ctx)
 	Log.Info("Reconciling Service")
 
-	frrNamespace, err := bgp.GetFRRConfigurationNamespace(ctx, r.Client, r.getFRRMigrationNamespace(), instance.Spec.FRRConfigurationNamespace)
+	frrNamespace, err := r.getFRRConfigurationNamespace(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("unable to determine FRR namespace: %w", err)
 	}
@@ -516,13 +610,6 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 		return ctrl.Result{}, err
 	}
 
-	// Clean up old FRRConfigurations from the old namespace if we've migrated to a new one
-	if frrNamespace != instance.Spec.FRRConfigurationNamespace {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, instance.Spec.FRRConfigurationNamespace); err != nil {
-			Log.Error(err, "Failed to cleanup old FRRConfigurations from namespace", "namespace", instance.Spec.FRRConfigurationNamespace)
-		}
-	}
-
 	// Clean up FRRConfigurations from the legacy metallb-system namespace (pre-OpenShift 4.20)
 	legacyNS := r.getLegacyMetalLBNamespace()
 	if frrNamespace != legacyNS {
@@ -583,7 +670,14 @@ func (r *BGPConfigurationReconciler) cleanupOldNamespaceFRRConfigurations(
 
 // getPodNetworkDetails - returns the podDetails for a list of pods in status.phase: Running
 // where the pod has the multus k8s_networkv1.NetworkAttachmentAnnot annotation
-// and its value is not '[]' OR has a predictableip label
+// and its value is not '[]' or has a predictableip label.
+//
+// The predictableip label is how Octavia and Designate advertise an address that is
+// not part of a network attachment, so its value cannot be cross-checked against the
+// pod's network status. It is only trusted because the pod is in a namespace the
+// deployment allows BGPConfigurations in, and its value is rejected unless it parses
+// as an IP address, so that it cannot turn into an arbitrary FRR prefix
+// (CVE-2026-133354).
 func getPodNetworkDetails(
 	ctx context.Context,
 	h *helper.Helper,
@@ -608,8 +702,13 @@ func getPodNetworkDetails(
 			hasPredictableIP := false
 			predictableIP := ""
 			if ipValue, ok := pod.Labels[networkv1.PredictableIPLabel]; ok && ipValue != "" {
-				hasPredictableIP = true
-				predictableIP = ipValue
+				if net.ParseIP(ipValue) != nil {
+					hasPredictableIP = true
+					predictableIP = ipValue
+				} else {
+					Log.Info("Ignoring predictableip label, its value is not an IP address",
+						"pod", pod.Name, "value", ipValue)
+				}
 			}
 
 			hasNetworkAttachment := false

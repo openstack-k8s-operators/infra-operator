@@ -25,10 +25,40 @@ import (
 
 	frrk8sv1 "github.com/metallb/frr-k8s/api/v1beta1"
 	networkv1 "github.com/openstack-k8s-operators/infra-operator/apis/network/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/condition"
+	. "github.com/openstack-k8s-operators/lib-common/modules/common/test/helpers" //revive:disable:dot-imports
 	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// createLabelledPod creates a running pod on worker-0 carrying labels, used to exercise
+// the predictableip label the BGPConfiguration controller reads off pods.
+func createLabelledPod(name types.NamespacedName, labels map[string]string, annotations map[string]string) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name.Name,
+			Namespace:   name.Namespace,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "foo",
+					Image: "foo:latest",
+					Ports: []corev1.ContainerPort{{ContainerPort: 80}},
+				},
+			},
+			TerminationGracePeriodSeconds: func() *int64 { i := int64(0); return &i }(),
+			NodeName:                      "worker-0",
+		},
+	}
+	Expect(k8sClient.Create(ctx, pod)).Should(Succeed())
+	th.SimulatePodPhaseRunning(name)
+
+	return pod
+}
 
 var _ = Describe("BGPConfiguration controller", func() {
 	var bgpcfgName types.NamespacedName
@@ -60,6 +90,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			// create a FRR configuration for a node
 			meallbFRRCfgName = types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
@@ -68,7 +99,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 			// create a nad config with gateway
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg = CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg = CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -106,11 +137,12 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 
 			// create a nad config with gateway
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -144,6 +176,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			// create a FRR configuration for a node
 			meallbFRRCfgName = types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
@@ -153,7 +186,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 			// create a nad config with gateway
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -236,6 +269,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS := th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			// create a FRR configuration for 2 nodes
 			meallbFRRCfgWorker0 := CreateFRRConfiguration(
 				types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"},
@@ -249,7 +283,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 			// create a nad config with gateway
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -316,6 +350,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS := th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			// create a FRR configuration for a node
 			meallbFRRCfgName = types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
@@ -324,7 +359,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 			// create a nad config with gateway
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -397,13 +432,14 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			meallbFRRCfgName = types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
 			Expect(meallbFRRCfg).To(Not(BeNil()))
 
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -439,13 +475,14 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			meallbFRRCfgName = types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
 			Expect(meallbFRRCfg).To(Not(BeNil()))
 
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -481,12 +518,13 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(metallbNS.Name)
 			// create a FRR configuration for a node
 			meallbFRRCfgName = types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
 			Expect(meallbFRRCfg).To(Not(BeNil()))
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -583,14 +621,12 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 		BeforeEach(func() {
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseLegacyFRRNamespace(metallbNS.Name)
 
 			// Use a unique namespace name to avoid envtest namespace leak
 			migrationNSName := "frr-migration-" + namespace
 			migrationNS = th.CreateNamespace(migrationNSName)
-			bgpReconciler.FRRMigrationNamespace = migrationNSName
-			DeferCleanup(func() {
-				bgpReconciler.FRRMigrationNamespace = ""
-			})
+			UseFRRNamespace(migrationNSName)
 
 			migrationFRRCfgName := types.NamespacedName{Namespace: migrationNS.Name, Name: "worker-0"}
 			migrationFRRCfg := CreateFRRConfiguration(migrationFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
@@ -598,7 +634,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -640,7 +676,10 @@ var _ = Describe("BGPConfiguration controller", func() {
 		var metallbNS *corev1.Namespace
 
 		BeforeEach(func() {
+			// Start out pre-migration: the cluster's FRR lives in the legacy namespace
+			// and the migration namespace does not exist yet.
 			metallbNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseLegacyFRRNamespace(metallbNS.Name)
 
 			meallbFRRCfgName := types.NamespacedName{Namespace: metallbNS.Name, Name: "worker-0"}
 			meallbFRRCfg := CreateFRRConfiguration(meallbFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
@@ -648,7 +687,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(metallbNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -682,10 +721,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 			)
 			Expect(migrationFRRCfg).To(Not(BeNil()))
 
-			bgpReconciler.FRRMigrationNamespace = migrationNSName
-			DeferCleanup(func() {
-				bgpReconciler.FRRMigrationNamespace = ""
-			})
+			UseFRRNamespace(migrationNSName)
 			DeferCleanup(th.DeleteInstance, migrationFRRCfg)
 
 			// Trigger a reconcile by updating the pod
@@ -729,6 +765,7 @@ var _ = Describe("BGPConfiguration controller", func() {
 		BeforeEach(func() {
 			// Create the new default namespace (openshift-frr-k8s)
 			defaultNS := th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+			UseFRRNamespace(defaultNS.Name)
 
 			defaultFRRCfgName := types.NamespacedName{Namespace: defaultNS.Name, Name: "worker-0"}
 			defaultFRRCfg := CreateFRRConfiguration(defaultFRRCfgName, GetMetalLBFRRConfigurationSpec("worker-0"))
@@ -736,14 +773,11 @@ var _ = Describe("BGPConfiguration controller", func() {
 
 			// Create the legacy metallb-system namespace with an owned FRRConfiguration
 			legacyNS = th.CreateNamespace("metallb-system-" + namespace)
-			bgpReconciler.LegacyMetalLBNamespace = legacyNS.Name
-			DeferCleanup(func() {
-				bgpReconciler.LegacyMetalLBNamespace = ""
-			})
+			UseLegacyFRRNamespace(legacyNS.Name)
 
 			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
 
-			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(defaultNS.Name))
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
 			bgpcfgName.Name = bgpcfg.GetName()
 			bgpcfgName.Namespace = bgpcfg.GetNamespace()
 
@@ -804,6 +838,212 @@ var _ = Describe("BGPConfiguration controller", func() {
 					Name:      podFrrName.Name,
 				}, &frrk8sv1.FRRConfiguration{})
 				g.Expect(err).To(HaveOccurred())
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+})
+
+// The specs below cover the containment added for CVE-2026-133354: a BGPConfiguration
+// is a namespaced resource, but reconciling one makes the operator write BGP routing
+// configuration into the cluster's FRR namespace with its own cluster-wide
+// permissions. Nothing a user can put in a BGPConfiguration, or in a pod it reads, may
+// decide where those writes go or what gets advertised.
+var _ = Describe("BGPConfiguration containment", func() {
+	var bgpcfgName types.NamespacedName
+	var podName types.NamespacedName
+	var podFrrName types.NamespacedName
+	var frrNS *corev1.Namespace
+	frrCfgNamespace := "openshift-frr-k8s"
+
+	BeforeEach(func() {
+		frrNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+		UseFRRNamespace(frrNS.Name)
+
+		// the per-node FRRConfiguration the operator clones neighbors and ASN from
+		nodeFRRCfg := CreateFRRConfiguration(
+			types.NamespacedName{Namespace: frrNS.Name, Name: "worker-0"},
+			GetMetalLBFRRConfigurationSpec("worker-0"))
+		Expect(nodeFRRCfg).To(Not(BeNil()))
+		DeferCleanup(th.DeleteInstance, nodeFRRCfg)
+	})
+
+	When("a BGPConfiguration is created in a namespace the operator does not allow", func() {
+		var tenantNamespace string
+
+		BeforeEach(func() {
+			tenantNamespace = "tenant-" + namespace
+			th.CreateNamespace(tenantNamespace)
+
+			nad := th.CreateNAD(types.NamespacedName{Namespace: tenantNamespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(tenantNamespace, GetBGPConfigurationSpec(""))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: tenantNamespace, Name: uuid.New().String()}
+			pod := createLabelledPod(
+				podName,
+				map[string]string{networkv1.PredictableIPLabel: "172.67.0.102"},
+				GetPodAnnotation(tenantNamespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+		})
+
+		It("should not create any FRRConfiguration for its pods", func() {
+			Consistently(func(g Gomega) {
+				err := k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should report why it is being ignored", func() {
+			th.ExpectCondition(
+				bgpcfgName,
+				ConditionGetterFunc(BGPConfigurationConditionGetter),
+				condition.ReadyCondition,
+				corev1.ConditionFalse,
+			)
+
+			Eventually(func(g Gomega) {
+				readyCondition := GetBGPConfiguration(bgpcfgName).Status.Conditions.Get(condition.ReadyCondition)
+				g.Expect(readyCondition).To(Not(BeNil()))
+				g.Expect(readyCondition.Message).To(ContainSubstring(tenantNamespace))
+				g.Expect(readyCondition.Message).To(ContainSubstring("BGP_ALLOWED_NAMESPACES"))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should not block deletion of the BGPConfiguration", func() {
+			bgpcfg := GetBGPConfiguration(bgpcfgName)
+			Expect(k8sClient.Delete(ctx, bgpcfg)).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				err := k8sClient.Get(ctx, bgpcfgName, &networkv1.BGPConfiguration{})
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	When("a namespace stops being allowed after FRRConfigurations were created for it", func() {
+		BeforeEach(func() {
+			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: namespace, Name: uuid.New().String()}
+			pod := createLabelledPod(podName, nil, GetPodAnnotation(namespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+
+			// the FRRConfiguration exists before the namespace is disallowed
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should withdraw the FRRConfigurations it had created", func() {
+			// An operator upgrade that introduces the allowlist, or a change to it,
+			// has to take the already advertised routes back down.
+			bgpReconciler.AllowedNamespaces = []string{"some-other-namespace"}
+
+			bgpcfg := GetBGPConfiguration(bgpcfgName)
+			bgpcfg.Annotations = map[string]string{"trigger-reconcile": "true"}
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Update(ctx, bgpcfg)).Should(Succeed())
+			}, timeout, interval).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				err := k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+
+			// and release the finalizer, so the resource is not left undeletable
+			Eventually(func(g Gomega) {
+				g.Expect(GetBGPConfiguration(bgpcfgName).Finalizers).To(BeEmpty())
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	When("a pod carries a predictableip label that is not an IP address", func() {
+		BeforeEach(func() {
+			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: namespace, Name: uuid.New().String()}
+			pod := createLabelledPod(
+				podName,
+				map[string]string{networkv1.PredictableIPLabel: "0.0.0.0_0"},
+				GetPodAnnotation(namespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+		})
+
+		It("should advertise the network attachment addresses and nothing else", func() {
+			Eventually(func(g Gomega) {
+				frr := GetFRRConfiguration(podFrrName)
+				g.Expect(frr).To(Not(BeNil()))
+				g.Expect(frr.Spec.BGP.Routers[0].Prefixes).To(ConsistOf("172.17.0.40/32"))
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	When("a BGPConfiguration names an FRR namespace of its own", func() {
+		var unrelatedNS *corev1.Namespace
+
+		BeforeEach(func() {
+			unrelatedNS = th.CreateNamespace("unrelated-" + namespace)
+
+			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(unrelatedNS.Name))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: namespace, Name: uuid.New().String()}
+			pod := createLabelledPod(podName, nil, GetPodAnnotation(namespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+		})
+
+		It("should write to the operator-configured FRR namespace instead", func() {
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+			}, timeout, interval).Should(Succeed())
+
+			Consistently(func(g Gomega) {
+				err := k8sClient.Get(ctx, types.NamespacedName{
+					Namespace: unrelatedNS.Name,
+					Name:      podFrrName.Name,
+				}, &frrk8sv1.FRRConfiguration{})
 				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
 			}, timeout, interval).Should(Succeed())
 		})
