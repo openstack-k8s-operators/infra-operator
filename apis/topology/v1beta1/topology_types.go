@@ -155,6 +155,16 @@ func EnsureTopologyRef(
 		return nil, "", fmt.Errorf("No valid TopologyRef input passed")
 	}
 
+	// Never finalize a Topology outside the consumer namespace: the requester
+	// may not own it. Same rule the service webhooks enforce on admission.
+	if err := ValidateTopologyNamespace(
+		topologyRef.Namespace,
+		*field.NewPath("spec", "topologyRef"),
+		h.GetBeforeObject().GetNamespace(),
+	); err != nil {
+		return nil, "", err
+	}
+
 	topology, hash, err := GetTopologyByName(
 		ctx,
 		h,
@@ -197,7 +207,9 @@ func EnsureTopologyRef(
 }
 
 // EnsureDeletedTopologyRef - remove the finalizer (passed as input) from the
-// referenced topology CR
+// referenced topology CR.
+// No namespace check here on purpose: a foreign ref recorded in status before
+// EnsureTopologyRef validated it must still be cleanable.
 func EnsureDeletedTopologyRef(
 	ctx context.Context,
 	h *helper.Helper,
