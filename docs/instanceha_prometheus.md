@@ -172,7 +172,15 @@ Gauges represent current values that can go up or down.
 |--------|-------------|
 | `instanceha_poll_consecutive_failures` | Current count of consecutive Nova API poll failures. Resets to 0 on success. |
 | `instanceha_hosts_processing` | Number of hosts currently being fenced/evacuated. |
+| `instanceha_heartbeat_present` | Per Nova compute `host`, 1 when a heartbeat was received within `HEARTBEAT_TIMEOUT`, otherwise 0. |
 | `instanceha_k8s_api_reachable` | Whether the Kubernetes API is reachable (1=yes, 0=no). |
+
+`instanceha_heartbeat_present` is emitted only when `CHECK_HEARTBEAT` is enabled
+and the listener has run for at least `HEARTBEAT_TIMEOUT`. It includes compute
+hosts that have never sent a heartbeat, including disabled Nova services. Values
+are refreshed on each successful Nova poll and removed when a host disappears
+from the Nova service list. If polling stops, values remain at their last state;
+monitor poll failures and InstanceHA availability separately.
 
 ### Histograms
 

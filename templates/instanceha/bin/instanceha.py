@@ -191,6 +191,11 @@ HEARTBEAT_REJECTED_TOTAL = Counter(
     'Heartbeat packets rejected',
     ['reason'],
 )
+HEARTBEAT_PRESENT = Gauge(
+    'instanceha_heartbeat_present',
+    'Whether a compute host sent a heartbeat within the configured timeout (1=yes, 0=no)',
+    ['host'],
+)
 K8S_API_REACHABLE = Gauge(
     'instanceha_k8s_api_reachable',
     'Whether the Kubernetes API is reachable (1=yes, 0=no)',
@@ -3408,6 +3413,36 @@ def _prepare_evacuation_resources(conn, service, services, compute_nodes, aggreg
     return compute_nodes, reserved_hosts, images, flavors
 
 
+def _prune_heartbeat_metrics(hosts):
+    for labels in list(HEARTBEAT_PRESENT._metrics):
+        if labels[0] not in hosts:
+            HEARTBEAT_PRESENT.remove(*labels)
+
+
+def _update_heartbeat_metrics(service, services):
+    """Publish heartbeat state for Nova compute hosts after the listener grace period."""
+    if not service.config.get_config_value('CHECK_HEARTBEAT'):
+        _prune_heartbeat_metrics(set())
+        return
+
+    now = time.monotonic()
+    timeout = service.config.get_config_value('HEARTBEAT_TIMEOUT')
+    with service.heartbeat_lock:
+        started = service.heartbeat_listener_start_time
+        timestamps = dict(service.heartbeat_hosts_timestamp)
+
+    if not started or now - started < timeout:
+        _prune_heartbeat_metrics(set())
+        return
+
+    hosts = {svc.host for svc in services}
+    for host in hosts:
+        last_heartbeat = timestamps.get(_extract_hostname(host), 0)
+        HEARTBEAT_PRESENT.labels(host=host).set(
+            int(last_heartbeat > 0 and now - last_heartbeat <= timeout))
+    _prune_heartbeat_metrics(hosts)
+
+
 def _filter_reachable_hosts(service, compute_nodes):
     """Filter out hosts still sending heartbeats (host OS alive, only nova-compute down).
 
@@ -4029,6 +4064,7 @@ def main():
                 continue
 
             services = conn.services.list(binary="nova-compute")
+            _update_heartbeat_metrics(service, services)
             if not services:
                 # A successful empty response means no host is currently
                 # reported down. Clear grace counters so a host that reappears

@@ -803,7 +803,7 @@ class TestMainLoopBackoff(unittest.TestCase):
         svc.config = Mock()
         svc.config.get_config_value = Mock(side_effect=lambda key: {
             'POLL': 5, 'DELTA': 30, 'LOGLEVEL': 'INFO',
-            'DISABLED': False, 'FENCING_TIMEOUT': 30,
+            'DISABLED': False, 'CHECK_HEARTBEAT': False, 'FENCING_TIMEOUT': 30,
             'EVACUATION_TIMEOUT': 300,
         }.get(key, Mock()))
         svc.update_health_hash = Mock()
