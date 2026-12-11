@@ -3413,10 +3413,16 @@ def _prepare_evacuation_resources(conn, service, services, compute_nodes, aggreg
     return compute_nodes, reserved_hosts, images, flavors
 
 
+def _prune_heartbeat_metrics(hosts):
+    for labels in list(HEARTBEAT_PRESENT._metrics):
+        if labels[0] not in hosts:
+            HEARTBEAT_PRESENT.remove(*labels)
+
+
 def _update_heartbeat_metrics(service, services):
     """Publish heartbeat state for Nova compute hosts after the listener grace period."""
     if not service.config.get_config_value('CHECK_HEARTBEAT'):
-        HEARTBEAT_PRESENT.clear()
+        _prune_heartbeat_metrics(set())
         return
 
     now = time.monotonic()
@@ -3426,7 +3432,7 @@ def _update_heartbeat_metrics(service, services):
         timestamps = dict(service.heartbeat_hosts_timestamp)
 
     if not started or now - started < timeout:
-        HEARTBEAT_PRESENT.clear()
+        _prune_heartbeat_metrics(set())
         return
 
     hosts = {svc.host for svc in services}
@@ -3434,9 +3440,7 @@ def _update_heartbeat_metrics(service, services):
         last_heartbeat = timestamps.get(_extract_hostname(host), 0)
         HEARTBEAT_PRESENT.labels(host=host).set(
             int(last_heartbeat > 0 and now - last_heartbeat <= timeout))
-    for labels in list(HEARTBEAT_PRESENT._metrics):
-        if labels[0] not in hosts:
-            HEARTBEAT_PRESENT.remove(*labels)
+    _prune_heartbeat_metrics(hosts)
 
 
 def _filter_reachable_hosts(service, compute_nodes):

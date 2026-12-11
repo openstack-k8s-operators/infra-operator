@@ -157,10 +157,10 @@ class TestHeartbeatMetrics(unittest.TestCase):
         self.service = instanceha.InstanceHAService(make_mock_config(CHECK_HEARTBEAT=True, HEARTBEAT_TIMEOUT=120))
         self.service.heartbeat_listener_start_time = 100
         self.service.heartbeat_hosts_timestamp.update({'healthy': 295, 'stale': 179})
-        instanceha.HEARTBEAT_PRESENT.clear()
+        instanceha._prune_heartbeat_metrics(set())
 
     def tearDown(self):
-        instanceha.HEARTBEAT_PRESENT.clear()
+        instanceha._prune_heartbeat_metrics(set())
         self.service.processing_executor.shutdown(wait=True)
 
     def value(self, host):
