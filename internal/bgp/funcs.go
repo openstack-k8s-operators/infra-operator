@@ -24,7 +24,9 @@ type PodDetail struct {
 }
 
 // GetFRRPodPrefixes - returns the FRRConfiguration prefix entries for a pod
-// secondary network interfaces in the format "10.10.10.10/32" for IPv4 or "::1/128" for IPv6
+// secondary network interfaces in the format "10.10.10.10/32" for IPv4 or "::1/128" for IPv6.
+// Invalid IPs are skipped - only syntactically valid IPs are advertised. This prevents
+// arbitrary string injection from pod labels (see CVE-2026-133354).
 func GetFRRPodPrefixes(networkStatus []k8s_networkv1.NetworkStatus) []string {
 	podPrefixes := []string{}
 	for _, podNetStat := range networkStatus {
@@ -33,13 +35,17 @@ func GetFRRPodPrefixes(networkStatus []k8s_networkv1.NetworkStatus) []string {
 		}
 
 		for _, ip := range podNetStat.IPs {
+			parsed := net.ParseIP(ip)
+			if parsed == nil {
+				continue
+			}
 			subnet := "/32"
-			if net.ParseIP(ip).To4() == nil {
+			if parsed.To4() == nil {
 				subnet = "/128"
 			}
-			ip = ip + subnet
-			if !util.StringInSlice(ip, podPrefixes) {
-				podPrefixes = append(podPrefixes, ip)
+			cidr := ip + subnet
+			if !util.StringInSlice(cidr, podPrefixes) {
+				podPrefixes = append(podPrefixes, cidr)
 			}
 		}
 	}
@@ -78,14 +84,19 @@ const OpenShiftFRRNamespace = "openshift-frr-k8s"
 // LegacyMetalLBNamespace is the FRR namespace used before OpenShift 4.20
 const LegacyMetalLBNamespace = "metallb-system"
 
-// GetFRRConfigurationNamespace checks whether migrationNamespace exists and returns it,
-// otherwise falls back to defaultNamespace.
-func GetFRRConfigurationNamespace(ctx context.Context, c client.Client, migrationNamespace, defaultNamespace string) (string, error) {
+// GetFRRConfigurationNamespace returns the namespace FRRConfigurations are written to.
+// It is migrationNamespace when that namespace exists on the cluster (OpenShift 4.20+),
+// and legacyNamespace otherwise.
+//
+// Both arguments come from the operator configuration, never from a BGPConfiguration
+// spec. A namespaced CR must not be able to direct the operator's cluster-wide writes
+// into a namespace of its choosing (CVE-2026-133354).
+func GetFRRConfigurationNamespace(ctx context.Context, c client.Client, migrationNamespace, legacyNamespace string) (string, error) {
 	ns := &corev1.Namespace{}
 	err := c.Get(ctx, types.NamespacedName{Name: migrationNamespace}, ns)
 	if err != nil {
 		if k8s_errors.IsNotFound(err) {
-			return defaultNamespace, nil
+			return legacyNamespace, nil
 		}
 		return "", err
 	}

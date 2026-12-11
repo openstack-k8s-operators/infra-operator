@@ -36,12 +36,20 @@ type FRRNodeConfigurationSelectorType struct {
 type BGPConfigurationSpec struct {
 	// +kubebuilder:validation:Optional
 	// +kubebuilder:default="openshift-frr-k8s"
-	// FRRConfigurationNamespace - namespace where to create the FRRConfiguration. Defaults to openshift-frr-k8s.
+	// FRRConfigurationNamespace - Deprecated, kept for API compatibility and ignored
+	// by the operator. BGPConfiguration is a namespaced resource, but the
+	// FRRConfigurations it drives are written with the operator's cluster-wide
+	// permissions, so letting the resource name its own target namespace would let
+	// any user who can create a BGPConfiguration write BGP routing configuration
+	// into a namespace they have no access to (CVE-2026-133354). The operator
+	// determines the namespace itself: openshift-frr-k8s when that namespace exists
+	// on the cluster, and metallb-system otherwise.
 	FRRConfigurationNamespace string `json:"frrConfigurationNamespace"`
 
 	// +kubebuilder:validation:Optional
-	// FRRNodeConfigurationSelector - per default the FRRConfiguration per node within the FRRConfigurationNamespace
-	// gets queried using the FRRConfiguration.spec.NodeSelector `kubernetes.io/hostname: worker-0`. In case a more
+	// FRRNodeConfigurationSelector - per default the FRRConfiguration per node within the
+	// operator-configured FRR namespace gets queried using the
+	// FRRConfiguration.spec.NodeSelector `kubernetes.io/hostname: worker-0`. In case a more
 	// specific
 	FRRNodeConfigurationSelector []FRRNodeConfigurationSelectorType `json:"frrNodeConfigurationSelector,omitempty"`
 }

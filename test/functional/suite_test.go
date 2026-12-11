@@ -364,4 +364,12 @@ var _ = BeforeEach(func() {
 	// We still request the delete of the Namespace to properly cleanup if
 	// we run the test in an existing cluster.
 	DeferCleanup(th.DeleteNamespace, namespace)
+
+	// The BGPConfiguration controller only acts on namespaces the deployment
+	// allows, which in a real deployment is the control-plane namespace. Each
+	// test run gets a fresh random namespace, so allow that one.
+	bgpReconciler.SetAllowedNamespaces([]string{namespace})
+	DeferCleanup(func() {
+		bgpReconciler.SetAllowedNamespaces(nil)
+	})
 })
