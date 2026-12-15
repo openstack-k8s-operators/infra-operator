@@ -406,10 +406,17 @@ func (r *BGPConfigurationReconciler) reconcileDelete(ctx context.Context, instan
 	return ctrl.Result{}, nil
 }
 
-// releaseReader returns the client the delete path discovers owned
-// FRRConfigurations through. It falls back to the cached client when no API reader
-// is configured, as for a reconciler constructed directly instead of through
-// SetupWithManager.
+// releaseReader returns the client owned FRRConfigurations are discovered through
+// before being withdrawn, on both the delete path and the cleanup at the end of a
+// normal reconcile.
+//
+// Those searches have to find configurations in namespaces this operator does not
+// otherwise deal with, so neither can go through the informer cache: releasing the
+// finalizer is one-shot and the cache can lag a configuration just created, and a
+// manager watching a subset of namespaces would quietly not see the rest.
+//
+// It falls back to the cached client when no API reader is configured, as for a
+// reconciler constructed directly instead of through SetupWithManager.
 func (r *BGPConfigurationReconciler) releaseReader() client.Reader {
 	if r.APIReader != nil {
 		return r.APIReader
@@ -531,7 +538,14 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 	// A failure here is returned rather than logged: the configurations left behind
 	// keep advertising their routes, and nothing else would retry the withdrawal
 	// until some later event reconciles this instance again.
-	if err := r.deleteOwnedFRRConfigurations(ctx, instance, r.Client, frrNamespace); err != nil {
+	//
+	// Discovered through the API server, as the delete path does, because this has
+	// to find configurations wherever they were put while the informer cache only
+	// covers the namespaces the manager watches. A cluster wide list against a
+	// namespace scoped cache does not fail, it silently returns the watched
+	// namespaces alone, so a configuration outside them would never be found and
+	// would keep advertising.
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance, r.releaseReader(), frrNamespace); err != nil {
 		return ctrl.Result{}, fmt.Errorf("unable to clean up FRRConfigurations outside FRR namespace %s: %w", frrNamespace, err)
 	}
 
