@@ -231,6 +231,20 @@ func TestGetFRRPodPrefixes(t *testing.T) {
 			},
 			want: []string{"172.17.0.40/32", "2001:db8::1/128"},
 		},
+		{
+			// An entry that is not an IP address would otherwise be concatenated
+			// with a mask and announced as a BGP prefix (CVE-2026-133354).
+			name: "entry that is not an IP address",
+			netStatus: []k8s_networkv1.NetworkStatus{
+				{
+					Name:      "predictableip",
+					Interface: "predictableip",
+					IPs:       []string{"0.0.0.0/0", "not-an-ip", "", "172.17.0.40"},
+					Default:   false,
+				},
+			},
+			want: []string{"172.17.0.40/32"},
+		},
 	}
 
 	for _, tt := range tests {

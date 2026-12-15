@@ -25,10 +25,41 @@ import (
 
 	frrk8sv1 "github.com/metallb/frr-k8s/api/v1beta1"
 	networkv1 "github.com/openstack-k8s-operators/infra-operator/apis/network/v1beta1"
+	"github.com/openstack-k8s-operators/lib-common/modules/common/condition"
+	//revive:disable-next-line:dot-imports
+	. "github.com/openstack-k8s-operators/lib-common/modules/common/test/helpers"
 	corev1 "k8s.io/api/core/v1"
 	k8s_errors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
+
+// createLabelledPod creates a running pod on worker-0 carrying labels, used to exercise
+// the predictableip label the BGPConfiguration controller reads off pods.
+func createLabelledPod(name types.NamespacedName, labels map[string]string, annotations map[string]string) *corev1.Pod {
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:        name.Name,
+			Namespace:   name.Namespace,
+			Labels:      labels,
+			Annotations: annotations,
+		},
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{
+				{
+					Name:  "foo",
+					Image: "foo:latest",
+					Ports: []corev1.ContainerPort{{ContainerPort: 80}},
+				},
+			},
+			TerminationGracePeriodSeconds: func() *int64 { i := int64(0); return &i }(),
+			NodeName:                      "worker-0",
+		},
+	}
+	Expect(k8sClient.Create(ctx, pod)).Should(Succeed())
+	th.SimulatePodPhaseRunning(name)
+
+	return pod
+}
 
 var _ = Describe("BGPConfiguration controller", func() {
 	var bgpcfgName types.NamespacedName
@@ -990,6 +1021,7 @@ var _ = Describe("BGPConfiguration with several control planes", func() {
 		namespaceB := "cp-b-" + namespace
 		th.CreateNamespace(namespaceA)
 		th.CreateNamespace(namespaceB)
+		bgpReconciler.SetAllowedNamespaces([]string{namespaceA, namespaceB})
 
 		for _, cpNamespace := range []string{namespaceA, namespaceB} {
 			nad := th.CreateNAD(types.NamespacedName{Namespace: cpNamespace, Name: "internalapi"}, GetNADSpec())
@@ -1038,5 +1070,172 @@ var _ = Describe("BGPConfiguration with several control planes", func() {
 		}, timeout, interval).Should(Succeed())
 
 		Expect(k8sClient.Get(ctx, frrCfgNameB, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+	})
+})
+
+// The specs below cover the containment added for CVE-2026-133354: a BGPConfiguration
+// is a namespaced resource, but reconciling one makes the operator write BGP routing
+// configuration into the cluster's FRR namespace with its own cluster-wide
+// permissions. Nothing a user can put in a BGPConfiguration, or in a pod it reads, may
+// decide where those writes go or what gets advertised.
+var _ = Describe("BGPConfiguration containment", func() {
+	var bgpcfgName types.NamespacedName
+	var podName types.NamespacedName
+	var podFrrName types.NamespacedName
+	var frrNS *corev1.Namespace
+	frrCfgNamespace := "openshift-frr-k8s"
+
+	BeforeEach(func() {
+		frrNS = th.CreateNamespace(frrCfgNamespace + "-" + namespace)
+		UseFRRNamespace(frrNS.Name)
+
+		// the per-node FRRConfiguration the operator clones neighbors and ASN from
+		nodeFRRCfg := CreateFRRConfiguration(
+			types.NamespacedName{Namespace: frrNS.Name, Name: "worker-0"},
+			GetMetalLBFRRConfigurationSpec("worker-0"))
+		Expect(nodeFRRCfg).To(Not(BeNil()))
+		DeferCleanup(th.DeleteInstance, nodeFRRCfg)
+	})
+
+	When("a BGPConfiguration is created in a namespace the operator does not allow", func() {
+		var tenantNamespace string
+
+		BeforeEach(func() {
+			tenantNamespace = "tenant-" + namespace
+			th.CreateNamespace(tenantNamespace)
+
+			nad := th.CreateNAD(types.NamespacedName{Namespace: tenantNamespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(tenantNamespace, GetBGPConfigurationSpec(""))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: tenantNamespace, Name: uuid.New().String()}
+			pod := createLabelledPod(
+				podName,
+				map[string]string{networkv1.PredictableIPLabel: "172.67.0.102"},
+				GetPodAnnotation(tenantNamespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+		})
+
+		It("should not create any FRRConfiguration for its pods", func() {
+			Consistently(func(g Gomega) {
+				err := k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should report why it is being ignored", func() {
+			th.ExpectCondition(
+				bgpcfgName,
+				ConditionGetterFunc(BGPConfigurationConditionGetter),
+				condition.ReadyCondition,
+				corev1.ConditionFalse,
+			)
+
+			Eventually(func(g Gomega) {
+				readyCondition := GetBGPConfiguration(bgpcfgName).Status.Conditions.Get(condition.ReadyCondition)
+				g.Expect(readyCondition).To(Not(BeNil()))
+				g.Expect(readyCondition.Message).To(ContainSubstring(tenantNamespace))
+				g.Expect(readyCondition.Message).To(ContainSubstring("BGP_ALLOWED_NAMESPACES"))
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should not block deletion of the BGPConfiguration", func() {
+			bgpcfg := GetBGPConfiguration(bgpcfgName)
+			Expect(k8sClient.Delete(ctx, bgpcfg)).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				err := k8sClient.Get(ctx, bgpcfgName, &networkv1.BGPConfiguration{})
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	When("a namespace stops being allowed after FRRConfigurations were created for it", func() {
+		BeforeEach(func() {
+			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: namespace, Name: uuid.New().String()}
+			pod := createLabelledPod(podName, nil, GetPodAnnotation(namespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+
+			// the FRRConfiguration exists before the namespace is disallowed
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})).Should(Succeed())
+			}, timeout, interval).Should(Succeed())
+		})
+
+		It("should withdraw the FRRConfigurations it had created", func() {
+			// An operator upgrade that introduces the allowlist, or a change to it,
+			// has to take the already advertised routes back down.
+			bgpReconciler.SetAllowedNamespaces([]string{"some-other-namespace"})
+
+			bgpcfg := GetBGPConfiguration(bgpcfgName)
+			bgpcfg.Annotations = map[string]string{"trigger-reconcile": "true"}
+			Eventually(func(g Gomega) {
+				g.Expect(k8sClient.Update(ctx, bgpcfg)).Should(Succeed())
+			}, timeout, interval).Should(Succeed())
+
+			Eventually(func(g Gomega) {
+				err := k8sClient.Get(ctx, podFrrName, &frrk8sv1.FRRConfiguration{})
+				g.Expect(k8s_errors.IsNotFound(err)).To(BeTrue())
+			}, timeout, interval).Should(Succeed())
+
+			// and release the finalizer, so the resource is not left undeletable
+			Eventually(func(g Gomega) {
+				g.Expect(GetBGPConfiguration(bgpcfgName).Finalizers).To(BeEmpty())
+			}, timeout, interval).Should(Succeed())
+		})
+	})
+
+	When("a pod carries a predictableip label that is not an IP address", func() {
+		BeforeEach(func() {
+			nad := th.CreateNAD(types.NamespacedName{Namespace: namespace, Name: "internalapi"}, GetNADSpec())
+			DeferCleanup(th.DeleteInstance, nad)
+
+			bgpcfg := CreateBGPConfiguration(namespace, GetBGPConfigurationSpec(""))
+			bgpcfgName.Name = bgpcfg.GetName()
+			bgpcfgName.Namespace = bgpcfg.GetNamespace()
+			DeferCleanup(th.DeleteInstance, bgpcfg)
+
+			podName = types.NamespacedName{Namespace: namespace, Name: uuid.New().String()}
+			pod := createLabelledPod(
+				podName,
+				map[string]string{networkv1.PredictableIPLabel: "0.0.0.0_0"},
+				GetPodAnnotation(namespace))
+			DeferCleanup(th.DeleteInstance, pod)
+
+			podFrrName = types.NamespacedName{
+				Namespace: frrNS.Name,
+				Name:      podName.Namespace + "-" + podName.Name,
+			}
+		})
+
+		It("should advertise the network attachment addresses and nothing else", func() {
+			Eventually(func(g Gomega) {
+				frr := GetFRRConfiguration(podFrrName)
+				g.Expect(frr).To(Not(BeNil()))
+				g.Expect(frr.Spec.BGP.Routers[0].Prefixes).To(ConsistOf("172.17.0.40/32"))
+			}, timeout, interval).Should(Succeed())
+		})
 	})
 })
