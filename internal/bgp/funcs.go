@@ -78,14 +78,19 @@ const OpenShiftFRRNamespace = "openshift-frr-k8s"
 // LegacyMetalLBNamespace is the FRR namespace used before OpenShift 4.20
 const LegacyMetalLBNamespace = "metallb-system"
 
-// GetFRRConfigurationNamespace checks whether migrationNamespace exists and returns it,
-// otherwise falls back to defaultNamespace.
-func GetFRRConfigurationNamespace(ctx context.Context, c client.Client, migrationNamespace, defaultNamespace string) (string, error) {
+// GetFRRConfigurationNamespace returns the namespace FRRConfigurations are written to.
+// It is migrationNamespace when that namespace exists on the cluster (OpenShift 4.20+),
+// and legacyNamespace otherwise.
+//
+// Both arguments come from the operator configuration, never from a BGPConfiguration
+// spec. A namespaced CR must not be able to direct the operator's cluster-wide writes
+// into a namespace of its choosing.
+func GetFRRConfigurationNamespace(ctx context.Context, c client.Client, migrationNamespace, legacyNamespace string) (string, error) {
 	ns := &corev1.Namespace{}
 	err := c.Get(ctx, types.NamespacedName{Name: migrationNamespace}, ns)
 	if err != nil {
 		if k8s_errors.IsNotFound(err) {
-			return defaultNamespace, nil
+			return legacyNamespace, nil
 		}
 		return "", err
 	}

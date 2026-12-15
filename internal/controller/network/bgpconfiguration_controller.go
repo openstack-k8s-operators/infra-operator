@@ -56,6 +56,10 @@ import (
 // BGPConfigurationReconciler reconciles a BGPConfiguration object
 type BGPConfigurationReconciler struct {
 	client.Client
+	// APIReader reads from the API server, bypassing the informer cache. It is
+	// used for reads a stale cache would turn into a wrong one-shot decision,
+	// and is set in SetupWithManager when not provided at construction.
+	APIReader              client.Reader
 	Kclient                kubernetes.Interface
 	Scheme                 *runtime.Scheme
 	FRRMigrationNamespace  string
@@ -65,6 +69,13 @@ type BGPConfigurationReconciler struct {
 // GetLogger returns a logger object with a prefix of "controller.name" and additional controller context fields
 func (r *BGPConfigurationReconciler) GetLogger(ctx context.Context) logr.Logger {
 	return log.FromContext(ctx).WithName("Controllers").WithName("BGPConfiguration")
+}
+
+// getFRRConfigurationNamespace returns the namespace FRRConfigurations are written to.
+// It is operator configuration only - see BGPConfigurationSpec.FRRConfigurationNamespace
+// for why the resource itself has no say in it.
+func (r *BGPConfigurationReconciler) getFRRConfigurationNamespace(ctx context.Context) (string, error) {
+	return bgp.GetFRRConfigurationNamespace(ctx, r.Client, r.getFRRMigrationNamespace(), r.getLegacyMetalLBNamespace())
 }
 
 func (r *BGPConfigurationReconciler) getFRRMigrationNamespace() string {
@@ -86,7 +97,7 @@ func (r *BGPConfigurationReconciler) getLegacyMetalLBNamespace() string {
 //+kubebuilder:rbac:groups=network.openstack.org,resources=bgpconfigurations/finalizers,verbs=update
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=list;watch
 //+kubebuilder:rbac:groups=core,resources=namespaces,verbs=get;list;watch
-//+kubebuilder:rbac:groups=frrk8s.metallb.io,resources=frrconfigurations,verbs=get;list;watch;create;update;patch;delete;deletecollection
+//+kubebuilder:rbac:groups=frrk8s.metallb.io,resources=frrconfigurations,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=k8s.cni.cncf.io,resources=network-attachment-definitions,verbs=get;list;watch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
@@ -183,6 +194,10 @@ func (r *BGPConfigurationReconciler) Reconcile(ctx context.Context, req ctrl.Req
 // SetupWithManager sets up the controller with the Manager.
 func (r *BGPConfigurationReconciler) SetupWithManager(ctx context.Context, mgr ctrl.Manager) error {
 	Log := r.GetLogger(ctx)
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
+	}
+
 	podFN := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, o client.Object) []reconcile.Request {
 		result := []reconcile.Request{}
 
@@ -370,37 +385,18 @@ func (r *BGPConfigurationReconciler) reconcileDelete(ctx context.Context, instan
 	Log := r.GetLogger(ctx)
 	Log.Info("Reconciling Service delete")
 
-	frrNamespace, err := bgp.GetFRRConfigurationNamespace(ctx, r.Client, r.getFRRMigrationNamespace(), instance.Spec.FRRConfigurationNamespace)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("unable to determine FRR namespace: %w", err)
-	}
-
-	// Delete all FRRConfiguration in the determined namespace,
-	// which have the correct owner and ownernamespace label
-	err = r.DeleteAllOf(
-		ctx,
-		&frrk8sv1.FRRConfiguration{},
-		client.InNamespace(frrNamespace),
-		client.MatchingLabels{
-			labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration")):      instance.Name,
-			labels.GetOwnerNameSpaceLabelSelector(labels.GetGroupLabel("bgpconfiguration")): instance.Namespace,
-		},
-	)
-	if err != nil && !k8s_errors.IsNotFound(err) {
-		return ctrl.Result{}, fmt.Errorf("error DeleteAllOf FRRConfiguration: %w", err)
-	}
-
-	if frrNamespace != instance.Spec.FRRConfigurationNamespace {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, instance.Spec.FRRConfigurationNamespace); err != nil {
-			return ctrl.Result{}, fmt.Errorf("error cleaning up FRRConfigurations from old namespace %s: %w", instance.Spec.FRRConfigurationNamespace, err)
-		}
-	}
-
-	legacyNS := r.getLegacyMetalLBNamespace()
-	if frrNamespace != legacyNS {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, legacyNS); err != nil {
-			return ctrl.Result{}, fmt.Errorf("error cleaning up FRRConfigurations from legacy namespace %s: %w", legacyNS, err)
-		}
+	// Withdraw every FRRConfiguration this instance owns, wherever it is, and keep
+	// the finalizer if a deletion fails so the next reconcile retries rather than
+	// orphaning configurations that would keep advertising their routes.
+	//
+	// The owned FRRConfigurations are discovered through the API server rather than
+	// the informer cache. Creating an FRRConfiguration is a direct API write, so the
+	// FRR informer can still be unaware of an object this operator just created when
+	// the instance is deleted. A cached list that misses it would release the
+	// finalizer and leave the object behind, and with the BGPConfiguration gone no
+	// later event retries the withdrawal.
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance, r.releaseReader()); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// Service is deleted so remove the finalizer.
@@ -410,11 +406,29 @@ func (r *BGPConfigurationReconciler) reconcileDelete(ctx context.Context, instan
 	return ctrl.Result{}, nil
 }
 
+// releaseReader returns the client owned FRRConfigurations are discovered through
+// before being withdrawn, on both the delete path and the cleanup at the end of a
+// normal reconcile.
+//
+// Those searches have to find configurations in namespaces this operator does not
+// otherwise deal with, so neither can go through the informer cache: releasing the
+// finalizer is one-shot and the cache can lag a configuration just created, and a
+// manager watching a subset of namespaces would quietly not see the rest.
+//
+// It falls back to the cached client when no API reader is configured, as for a
+// reconciler constructed directly instead of through SetupWithManager.
+func (r *BGPConfigurationReconciler) releaseReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
 func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instance *networkv1.BGPConfiguration, helper *helper.Helper) (ctrl.Result, error) {
 	Log := r.GetLogger(ctx)
 	Log.Info("Reconciling Service")
 
-	frrNamespace, err := bgp.GetFRRConfigurationNamespace(ctx, r.Client, r.getFRRMigrationNamespace(), instance.Spec.FRRConfigurationNamespace)
+	frrNamespace, err := r.getFRRConfigurationNamespace(ctx)
 	if err != nil {
 		return ctrl.Result{}, fmt.Errorf("unable to determine FRR namespace: %w", err)
 	}
@@ -516,66 +530,111 @@ func (r *BGPConfigurationReconciler) reconcileNormal(ctx context.Context, instan
 		return ctrl.Result{}, err
 	}
 
-	// Clean up old FRRConfigurations from the old namespace if we've migrated to a new one
-	if frrNamespace != instance.Spec.FRRConfigurationNamespace {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, instance.Spec.FRRConfigurationNamespace); err != nil {
-			Log.Error(err, "Failed to cleanup old FRRConfigurations from namespace", "namespace", instance.Spec.FRRConfigurationNamespace)
-		}
-	}
-
-	// Clean up FRRConfigurations from the legacy metallb-system namespace (pre-OpenShift 4.20)
-	legacyNS := r.getLegacyMetalLBNamespace()
-	if frrNamespace != legacyNS {
-		if err := r.cleanupOldNamespaceFRRConfigurations(ctx, instance, legacyNS); err != nil {
-			Log.Error(err, "Failed to cleanup legacy FRRConfigurations from namespace", "namespace", legacyNS)
-		}
+	// Withdraw anything this instance owns outside the FRR namespace now in use: the
+	// legacy metallb-system namespace on a cluster that predates OpenShift 4.20, and
+	// the namespace spec.frrConfigurationNamespace named back when that field was
+	// honoured.
+	//
+	// A failure here is returned rather than logged: the configurations left behind
+	// keep advertising their routes, and nothing else would retry the withdrawal
+	// until some later event reconciles this instance again.
+	//
+	// Discovered through the API server, as the delete path does, because this has
+	// to find configurations wherever they were put while the informer cache only
+	// covers the namespaces the manager watches. A cluster wide list against a
+	// namespace scoped cache does not fail, it silently returns the watched
+	// namespaces alone, so a configuration outside them would never be found and
+	// would keep advertising.
+	if err := r.deleteOwnedFRRConfigurations(ctx, instance, r.releaseReader(), frrNamespace); err != nil {
+		return ctrl.Result{}, fmt.Errorf("unable to clean up FRRConfigurations outside FRR namespace %s: %w", frrNamespace, err)
 	}
 
 	Log.Info("Reconciled Service successfully")
 	return ctrl.Result{}, nil
 }
 
+// deleteStaleFRRConfigurations deletes the FRRConfigurations instance owns whose pod is
+// no longer in podNetworkDetailList, because it was deleted, completed, failed or went
+// unknown.
+//
+// frrConfigList holds every FRRConfiguration in the FRR namespace, which is shared: the
+// node configurations frr-k8s is given, and the configurations every other
+// BGPConfiguration on the cluster owns. Only the ones carrying this instance's owner
+// name and namespace are ours to delete. Without that check, two control planes would
+// each treat the other's configurations as stale and delete them in a loop - which
+// the FRR namespace no longer being per-resource makes reachable.
 func (r *BGPConfigurationReconciler) deleteStaleFRRConfigurations(ctx context.Context, instance *networkv1.BGPConfiguration, podNetworkDetailList []bgp.PodDetail, frrConfigList *frrk8sv1.FRRConfigurationList, groupLabel string) error {
+	ownerNameLabel := labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration"))
+	ownerNamespaceLabel := labels.GetOwnerNameSpaceLabelSelector(labels.GetGroupLabel("bgpconfiguration"))
+
 	for _, cfg := range frrConfigList.Items {
 		frrLabels := cfg.GetLabels()
-		if _, ok := frrLabels[labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration"))]; ok {
-			if podName, ok := frrLabels[groupLabel+"/pod-name"]; ok {
-				f := func(p bgp.PodDetail) bool {
-					return p.Name == podName && p.Namespace == instance.Namespace
-				}
-				idx := slices.IndexFunc(podNetworkDetailList, f)
-				if idx < 0 {
-					// There is no pod in the namespace corrsponding to the FRRConfiguration, delete it
-					if err := r.Delete(ctx, &cfg); err != nil && !k8s_errors.IsNotFound(err) {
-						return fmt.Errorf("unable to delete FRRConfiguration %w", err)
-					}
-					r.GetLogger(ctx).Info(fmt.Sprintf("pod with name: %s either in state deleted, completed, failed or unknown, deleted FRRConfiguration %s", podName, cfg.Name))
-				}
+		if frrLabels[ownerNameLabel] != instance.Name || frrLabels[ownerNamespaceLabel] != instance.Namespace {
+			continue
+		}
+
+		podName, ok := frrLabels[groupLabel+"/pod-name"]
+		if !ok {
+			continue
+		}
+
+		f := func(p bgp.PodDetail) bool {
+			return p.Name == podName && p.Namespace == instance.Namespace
+		}
+		if slices.IndexFunc(podNetworkDetailList, f) < 0 {
+			// There is no pod in the namespace corrsponding to the FRRConfiguration, delete it
+			if err := r.Delete(ctx, &cfg); err != nil && !k8s_errors.IsNotFound(err) {
+				return fmt.Errorf("unable to delete FRRConfiguration %w", err)
 			}
+			r.GetLogger(ctx).Info(fmt.Sprintf("pod with name: %s either in state deleted, completed, failed or unknown, deleted FRRConfiguration %s", podName, cfg.Name))
 		}
 	}
 	return nil
 }
 
-func (r *BGPConfigurationReconciler) cleanupOldNamespaceFRRConfigurations(
+// deleteOwnedFRRConfigurations deletes the FRRConfigurations instance owns in every
+// namespace, apart from those in keepNamespaces.
+//
+// discover reads the list of owned FRRConfigurations. The delete path passes an
+// uncached reader, where a stale list would produce a wrong one-shot decision;
+// callers that reconcile again on later events can pass the cached client.
+//
+// The search is by owner label rather than by a list of namespaces to look in, because
+// the namespace a configuration was written to is not always one the operator would
+// choose now. Earlier versions wrote to the namespace named in
+// spec.frrConfigurationNamespace, which is now ignored, and that field may since have
+// been edited to something else again. Anything carrying this instance's owner labels
+// is this instance's to withdraw, wherever an earlier version happened to put it, and
+// leaving one behind means it keeps advertising its routes.
+func (r *BGPConfigurationReconciler) deleteOwnedFRRConfigurations(
 	ctx context.Context,
 	instance *networkv1.BGPConfiguration,
-	oldNamespace string,
+	discover client.Reader,
+	keepNamespaces ...string,
 ) error {
 	Log := r.GetLogger(ctx)
-	Log.Info("Cleaning up old FRRConfigurations", "namespace", oldNamespace)
 
-	err := r.DeleteAllOf(
-		ctx,
-		&frrk8sv1.FRRConfiguration{},
-		client.InNamespace(oldNamespace),
-		client.MatchingLabels{
-			labels.GetOwnerNameLabelSelector(labels.GetGroupLabel("bgpconfiguration")):      instance.Name,
-			labels.GetOwnerNameSpaceLabelSelector(labels.GetGroupLabel("bgpconfiguration")): instance.Namespace,
-		},
-	)
-	if err != nil && !k8s_errors.IsNotFound(err) {
-		return fmt.Errorf("error DeleteAllOf FRRConfiguration in old namespace %s: %w", oldNamespace, err)
+	groupLabel := labels.GetGroupLabel("bgpconfiguration")
+	frrConfigList := &frrk8sv1.FRRConfigurationList{}
+	err := discover.List(ctx, frrConfigList, client.MatchingLabels{
+		labels.GetOwnerNameLabelSelector(groupLabel):      instance.Name,
+		labels.GetOwnerNameSpaceLabelSelector(groupLabel): instance.Namespace,
+	})
+	if err != nil {
+		return fmt.Errorf("unable to retrieve owned FRRConfigurationList: %w", err)
+	}
+
+	for i := range frrConfigList.Items {
+		cfg := &frrConfigList.Items[i]
+		if slices.Contains(keepNamespaces, cfg.Namespace) {
+			continue
+		}
+
+		if err := r.Delete(ctx, cfg); err != nil && !k8s_errors.IsNotFound(err) {
+			return fmt.Errorf("unable to delete FRRConfiguration %s/%s: %w", cfg.Namespace, cfg.Name, err)
+		}
+		Log.Info("Deleted owned FRRConfiguration outside the FRR namespace in use",
+			"namespace", cfg.Namespace, "name", cfg.Name)
 	}
 
 	return nil

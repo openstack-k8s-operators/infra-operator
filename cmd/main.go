@@ -40,6 +40,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
+	"github.com/openstack-k8s-operators/infra-operator/internal/bgp"
 	instancehacontroller "github.com/openstack-k8s-operators/infra-operator/internal/controller/instanceha"
 	memcachedcontroller "github.com/openstack-k8s-operators/infra-operator/internal/controller/memcached"
 	networkcontroller "github.com/openstack-k8s-operators/infra-operator/internal/controller/network"
@@ -243,7 +244,15 @@ func main() {
 	}
 
 	// apply common openstack operator manager options
-	err := operator.SetManagerOptions(&options, setupLog)
+	//
+	// The BGPConfiguration controller lists FRRConfigurations in the cluster's FRR
+	// namespace, which is no part of an OpenStack deployment, so it has to stay in
+	// the cache when the manager is restricted to the namespaces of one. Both
+	// candidates are declared because which of them is in use is discovered against
+	// the API server while reconciling, long after the cache is built; watching the
+	// one that does not exist costs nothing.
+	err := operator.SetManagerOptions(&options, setupLog,
+		operator.WithCacheExtraNamespaces(bgp.OpenShiftFRRNamespace, bgp.LegacyMetalLBNamespace))
 	if err != nil {
 		setupLog.Error(err, "unable to set manager options")
 		os.Exit(1)
