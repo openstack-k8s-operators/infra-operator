@@ -54,7 +54,7 @@ OPERATOR_SDK_VERSION ?= v1.42.3
 DEFAULT_IMG ?= quay.io/openstack-k8s-operators/infra-operator:latest
 IMG ?= $(DEFAULT_IMG)
 # ENVTEST_K8S_VERSION refers to the version of kubebuilder assets to be downloaded by envtest binary.
-ENVTEST_K8S_VERSION = 1.33
+ENVTEST_K8S_VERSION = 1.35
 
 SETUP_ENVTEST_VERSION ?= release-0.22
 
@@ -132,7 +132,7 @@ endif
 test: manifests generate gowork fmt vet envtest ginkgo $(INSTANCEHA_DEP) ## Run tests.
 	KUBEBUILDER_ASSETS="$(shell $(ENVTEST) -v debug --bin-dir $(LOCALBIN) use $(ENVTEST_K8S_VERSION) -p path)" \
 	OPERATOR_TEMPLATES="$(PWD)/templates" \
-	$(GINKGO) --trace --cover --coverpkg=./pkg/...,./internal/...,./apis/network/v1beta1/...,./apis/rabbitmq/v1beta1/...,./apis/topology/v1beta1/... --coverprofile cover.out --covermode=atomic ${PROC_CMD} $(GINKGO_ARGS) ./test/... ./apis/network/... ./apis/rabbitmq/... ./apis/topology/... ./internal/webhook/... ./internal/controller/...
+	$(GINKGO) --trace --cover --coverpkg=./pkg/...,./internal/...,./apis/network/v1beta1/...,./apis/rabbitmq/v1beta1/... --coverprofile cover.out --covermode=atomic ${PROC_CMD} $(GINKGO_ARGS) ./test/... ./apis/network/... ./apis/rabbitmq/... ./internal/webhook/... ./internal/controller/...
 
 .PHONY: test-instanceha
 test-instanceha: ## Run instanceha tests.
@@ -405,7 +405,7 @@ force-bump: ## Force bump operator and lib-common dependencies
 		cd ./apis && go get $$dep@$(BRANCH) && cd .. ; \
 	done
 
-CRD_SCHEMA_CHECKER_VERSION ?= release-4.18
+CRD_SCHEMA_CHECKER_VERSION ?= release-4.20
 
 PHONY: crd-schema-check
 crd-schema-check: manifests

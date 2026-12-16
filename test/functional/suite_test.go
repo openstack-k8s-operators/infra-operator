@@ -339,6 +339,14 @@ var _ = BeforeSuite(func() {
 	}).SetupWithManager(k8sManager)
 	Expect(err).ToNot(HaveOccurred())
 
+	// Initialize environmental defaults (container images) so the controllers
+	// produce valid workloads without relying on webhook defaulting.
+	redisv1.SetupDefaults()
+	rabbitmqv1.SetupDefaults()
+	memcachedv1.SetupDefaults()
+	networkv1.SetupDefaults()
+	instancehav1.SetupDefaults()
+
 	th.CreateClusterNetworkConfig()
 
 	go func() {
